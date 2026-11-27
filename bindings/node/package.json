@@ -14,10 +14,6 @@
   "engines": {
     "node": ">=18"
   },
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "tsc -p tsconfig.json && node --test dist/test/"
-  },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "node-addon-api": "^8.0.0",
