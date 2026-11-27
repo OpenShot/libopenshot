@@ -4,18 +4,19 @@
 /**
  * libopenshot for Node.js.
  *
- * Everything in the C++ `openshot` namespace is exported with the same names
- * as the Python bindings (`import { Timeline, Clip, FFmpegReader } from 'openshot'`).
+ * Everything in the C++ `openshot` namespace is exported under its C++ name
+ * (`import { Timeline, Clip, FFmpegReader } from 'openshot'`).
  *
- * Differences from Python, due to JavaScript:
- *  - `std::vector`/`std::pair`/`std::map<string,int>` values are plain arrays / objects.
+ * How C++ types appear in JavaScript:
+ *  - `std::vector`, `std::pair` and `std::map<string, int>` values are plain arrays / objects.
  *  - `std::list<Clip*>` (e.g. `Timeline.Clips()`) is an array.
- *  - Wrapped vector classes (CoordinateVector, PointsVector, ...) are iterable.
+ *  - Wrapped container classes (`PointsVector`, `MetadataMap`, ...) are iterable.
  *  - `Fraction` has `valueOf()` (so `+fps` / `fps * 2` work), `multiply()`, `divide()`, `toJSON()`.
  *  - `Profile` comparisons are `isEqual()`, `isLessThan()`, `isGreaterThan()`.
  *  - `Frame.GetPixelsBytes()` / `GetPixelsRowBytes(row)` return a Node `Buffer`.
  *  - The static `Frame::GetSamplesPerFrame` overload is `Frame.GetSamplesPerFrameStatic`.
- *  - Calls are synchronous (like Python); heavy work belongs in a worker thread.
+ *  - C++ exceptions are thrown as JavaScript `Error`s.
+ *  - Calls are synchronous; heavy work belongs in a worker thread.
  */
 export * from './openshot';
 export { native } from './loader';
