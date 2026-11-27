@@ -183,6 +183,7 @@ target_link_libraries(${_nodeopenshot_target} PUBLIC openshot)
 ############### TYPESCRIPT PACKAGE ################
 set(_ts_sources
   "${CMAKE_CURRENT_SOURCE_DIR}/src/index.ts"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/iterable.ts"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/loader.ts")
 file(GLOB _ts_tests "${CMAKE_CURRENT_SOURCE_DIR}/test/*.ts")
 set(_ts_generated "${NODE_PACKAGE_DIR}/src/openshot.ts")

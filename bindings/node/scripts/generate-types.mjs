@@ -502,7 +502,7 @@ function members(cls) {
     return out.filter((m) => m.attrs.wrap_name && !isIgnored(m) && (m.attrs.access ?? 'public') === 'public');
 }
 
-/** Which classes are std::vector / std::map instantiations (iterable in index.ts) */
+/** Which classes are std::vector / std::map instantiations (made iterable at load) */
 /** @param {XNode} cls */
 function templateKind(cls) {
     const { name, args } = splitTemplate(cls.attrs.name ?? '');
@@ -519,6 +519,7 @@ emit('// Do not edit: changes are overwritten when the bindings are rebuilt.');
 emit('// SPDX-License-Identifier: LGPL-3.0-or-later');
 emit('/* eslint-disable */');
 emit(`import { native } from ${JSON.stringify(loaderPath)};`);
+emit("import { makeMapIterable, makeVectorIterable } from './iterable';");
 emit('');
 emit('const n: any = native;');
 emit('');
@@ -639,6 +640,9 @@ for (const info of infos.values()) {
     block.push(...dedupe(info.stat));
     block.push('}');
     block.push(`export const ${js}: ${js}Constructor = n.${js};`);
+    const tk = templateKind(cls);
+    if (tk?.kind === 'vector') block.push(`makeVectorIterable(${js});`);
+    if (tk?.kind === 'map') block.push(`makeMapIterable(${js});`);
     block.push('');
     classBlocks.push(block.join('\n'));
 }
