@@ -175,14 +175,34 @@ test('native C++ exceptions become JS errors', () => {
     assert.throws(() => t.SetJson('{not json'), Error);
 });
 
-test('profiles and comparisons', () => {
+test('profiles and comparisons', (t) => {
     const file = path.join(mediaDir, 'example_profile1');
-    if (!fs.existsSync(file)) return;
+    if (!fs.existsSync(file)) {
+        t.skip(`example profiles not found in ${mediaDir}`);
+        return;
+    }
     const p1 = new Profile(file);
     const p2 = new Profile(path.join(mediaDir, 'example_profile2'));
     assert.ok(p1.info.width > 0);
     assert.ok(p1.isEqual(p1));
     assert.equal(p1.isLessThan(p2), p2.isGreaterThan(p1));
+});
+
+test('Qt text rendering with InitQtApplication', () => {
+    assert.equal(typeof openshot.InitQtApplication(), 'boolean');
+    assert.equal(openshot.InitQtApplication(), false); // already created
+
+    const r = new openshot.QtHtmlReader(320, 240, 0, 0, openshot.GRAVITY_CENTER,
+        '<p>Hello</p>', '* {color:#ffffff; font-size:24pt;}', '#000000');
+    r.Open();
+    try {
+        const pixels = r.GetFrame(1)?.GetPixelsBytes();
+        assert.ok(pixels);
+        // Some text was drawn: at least one bright pixel on the black background
+        assert.ok(pixels.some((v, i) => i % 4 === 0 && v > 128));
+    } finally {
+        r.Close();
+    }
 });
 
 test('encode with FFmpegWriter and read back (metadata map is iterable)', (t) => {
