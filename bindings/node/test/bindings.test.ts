@@ -139,7 +139,10 @@ test('timeline with clips and effects', () => {
         const json = JSON.parse(t.Json());
         assert.equal(json.clips.length, 1);
     } finally {
+        // The timeline holds raw pointers to c, r and blur: detach them
+        // before they can be garbage collected (see README, Object lifetimes)
         t.Close();
+        t.Clear();
     }
 });
 

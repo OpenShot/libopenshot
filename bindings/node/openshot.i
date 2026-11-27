@@ -46,6 +46,13 @@ class QWidget;
 
 %newobject openshot::Clip::CreateReader;
 
+/* Ownership: methods such as Timeline::AddClip, Clip::AddEffect and
+ * Clip(ReaderBase*) store raw pointers without taking ownership, and these
+ * bindings do not change that. JS-created objects are deleted by their own
+ * GC finalizers, in no particular order, so callers must detach a parent
+ * (Timeline::Close() then Clear()) before its children can be collected.
+ * See "Object lifetimes" in README.md. */
+
 /* SWIG/Node cannot dispatch one name across static and instance overloads */
 %rename(GetSamplesPerFrameStatic) openshot::Frame::GetSamplesPerFrame(int64_t, openshot::Fraction, int, int);
 

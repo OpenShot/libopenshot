@@ -22,6 +22,7 @@ t.Open();
 const frame = t.GetFrame(1);          // Frame | null
 const rgba = frame?.GetPixelsBytes(); // Buffer (RGBA8888, frame.GetBytesPerLine() per row)
 t.Close();
+t.Clear(); // detach the clip before it can be garbage collected (see Object lifetimes)
 ```
 
 ## Requirements
@@ -78,3 +79,30 @@ On a machine without a display (a server, CI or a container), set
 Readers that render text with Qt (`QtHtmlReader`, `QtTextReader`, and the
 `Caption` effect) need a Qt application. Call `InitQtApplication()` once
 before using them; see `examples/ExampleHtml.ts`.
+
+## Object lifetimes
+
+libopenshot's C++ API stores plain pointers to objects it does not own: a
+`Timeline` points to the clips and effects added to it, and a `Clip` to its
+reader and effects. Objects you create in JavaScript are freed by the garbage
+collector in no particular order, so a timeline can be destroyed after the
+clips, effects or readers it points to, and Node can crash.
+
+Detach a timeline before letting go of it, or before the script ends:
+
+```ts
+const t = new Timeline(1280, 720, new Fraction(30, 1), 44100, 2, LAYOUT_STEREO);
+try {
+    const clip = new Clip(new FFmpegReader('video.mp4'));
+    clip.AddEffect(new Blur());
+    t.AddClip(clip);
+    t.Open();
+    // ... render ...
+} finally {
+    t.Close(); // closes the clips and their readers
+    t.Clear(); // the timeline lets go of its clips and effects
+}
+```
+
+The same applies to a clip that is not on a timeline: call `Close()` on it
+before letting go of its reader.
