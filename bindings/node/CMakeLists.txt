@@ -159,6 +159,17 @@ set(_ts_sources
 file(GLOB _ts_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/*.ts")
 set(_ts_generated "${NODE_PACKAGE_DIR}/src/openshot.ts")
 
+# package.json, with the libopenshot version (the source copy says 0.0.0).
+# Rewritten when the source file changes; only touched if the result differs.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/package.json")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/package.json" _package_json)
+string(REGEX REPLACE "\"version\": \"[^\"]*\""
+  "\"version\": \"${PROJECT_VERSION_FULL}\"" _package_json "${_package_json}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/package.json.in" "${_package_json}")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/package.json.in"
+  "${NODE_PACKAGE_DIR}/package.json" COPYONLY)
+
 # Reuse bindings/node/node_modules (typescript, @types/node) from the package
 if (NOT EXISTS "${NODE_PACKAGE_DIR}/node_modules")
   file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/node_modules"
@@ -174,7 +185,6 @@ else()
     OUTPUT "${NODE_PACKAGE_DIR}/dist/src/index.js" "${_ts_generated}"
     # Package skeleton
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${CMAKE_CURRENT_SOURCE_DIR}/package.json"
       "${CMAKE_CURRENT_SOURCE_DIR}/tsconfig.json"
       "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
       "${NODE_PACKAGE_DIR}/"

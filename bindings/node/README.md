@@ -29,7 +29,7 @@ t.Clear(); // detach the clip before it can be garbage collected (see Object lif
 
 - libopenshot's own build dependencies (see `INSTALL.md` in the repository root)
 - SWIG 4.1 or newer
-- Node.js 18 or newer, with npm
+- Node.js 20 or newer, with npm
 - CMake 3.14 or newer
 - On Windows (untested): `node.lib` for your Node.js version, from
   `https://nodejs.org/dist/<version>/win-x64/node.lib`, passed to CMake as
