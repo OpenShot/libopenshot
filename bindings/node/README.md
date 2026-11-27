@@ -1,3 +1,9 @@
+<!--
+© OpenShot Studios, LLC
+
+SPDX-License-Identifier: LGPL-3.0-or-later
+-->
+
 # libopenshot for Node.js (TypeScript)
 
 Node.js bindings for [libopenshot](https://github.com/OpenShot/libopenshot),

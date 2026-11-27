@@ -16,6 +16,8 @@
  *
  * Usage: node generate-types.mjs <openshot.xml> <out.ts> [loader import path]
  *
+ * Copyright (c) 2008-2026 OpenShot Studios, LLC
+ *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
