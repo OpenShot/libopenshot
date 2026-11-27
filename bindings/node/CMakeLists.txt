@@ -32,13 +32,9 @@ if (NOT SWIG_FOUND)
 endif()
 include(${SWIG_USE_FILE})
 
-### Use modern SWIG target behavior when available
-if (POLICY CMP0078)
-  cmake_policy(SET CMP0078 NEW)
-endif()
-if (POLICY CMP0086)
-  cmake_policy(SET CMP0086 NEW)
-endif()
+### Use modern SWIG target behavior (both policies exist in CMake 3.14)
+cmake_policy(SET CMP0078 NEW)
+cmake_policy(SET CMP0086 NEW)
 
 ### Locate Node.js, its Node-API headers, and node-addon-api
 find_program(NODE_EXECUTABLE NAMES node nodejs DOC "Node.js executable")
@@ -85,12 +81,6 @@ set(NODE_PACKAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/package")
 set(NODE_SWIG_XML "${CMAKE_CURRENT_BINARY_DIR}/openshot.xml")
 file(MAKE_DIRECTORY "${NODE_PACKAGE_DIR}")
 
-if (CMAKE_VERSION VERSION_LESS 3.12)
-  include_directories(
-    "${PROJECT_SOURCE_DIR}/src"
-    "${PROJECT_BINARY_DIR}/src")
-endif()
-
 ### Enable C++ in SWIG, select the Node-API backend, and dump the parse
 ### tree (used to generate the TypeScript types)
 set_property(SOURCE openshot.i PROPERTY CPLUSPLUS ON)
@@ -98,25 +88,9 @@ set_property(SOURCE openshot.i PROPERTY SWIG_MODULE_NAME openshot)
 set_property(SOURCE openshot.i PROPERTY COMPILE_OPTIONS
   -napi -xmlout ${NODE_SWIG_XML})
 
-# Set the SWIG_FLAGS from the library target, IFF its
-# COMPILE_DEFINITIONS property is set (in practice, always true)
-if(CMAKE_VERSION VERSION_GREATER 3.15)
-  set(_defs
-    $<REMOVE_DUPLICATES:$<TARGET_PROPERTY:openshot,COMPILE_DEFINITIONS>>)
-elseif(CMAKE_VERSION VERSION_GREATER 3.12)
-  set(_defs $<TARGET_PROPERTY:openshot,COMPILE_DEFINITIONS>)
-endif()
-if(DEFINED _defs)
-  set_property(SOURCE openshot.i PROPERTY
-    COMPILE_DEFINITIONS ${_defs})
-else()
-  get_property(_defs TARGET openshot PROPERTY COMPILE_DEFINITIONS)
-  foreach(_d ${_defs})
-    list(APPEND _flags -D${_d})
-  endforeach()
-  set_property(SOURCE openshot.i PROPERTY
-    SWIG_FLAGS ${_flags})
-endif()
+### Pass the library's compile definitions to SWIG (e.g. USE_OPENCV)
+set_property(SOURCE openshot.i PROPERTY
+  COMPILE_DEFINITIONS $<TARGET_PROPERTY:openshot,COMPILE_DEFINITIONS>)
 
 ### Suppress a ton of warnings in the generated SWIG C++ code
 set(SWIG_CXX_FLAGS "-Wno-unused-variable -Wno-unused-function \
@@ -127,14 +101,8 @@ separate_arguments(sw_flags UNIX_COMMAND ${SWIG_CXX_FLAGS})
 set_property(SOURCE openshot.i PROPERTY GENERATED_COMPILE_OPTIONS ${sw_flags})
 
 ### Take include dirs from target
-if(CMAKE_VERSION VERSION_GREATER 3.15)
-  set(_inc $<REMOVE_DUPLICATES:$<TARGET_PROPERTY:openshot,INCLUDE_DIRECTORIES>>)
-elseif(CMAKE_VERSION VERSION_GREATER 3.12)
-  set(_inc $<TARGET_PROPERTY:openshot,INCLUDE_DIRECTORIES>)
-endif()
-if (DEFINED _inc)
-  set_property(SOURCE openshot.i PROPERTY INCLUDE_DIRECTORIES ${_inc})
-endif()
+set_property(SOURCE openshot.i PROPERTY
+  INCLUDE_DIRECTORIES $<TARGET_PROPERTY:openshot,INCLUDE_DIRECTORIES>)
 
 ### Properly manage dependencies (regenerate bindings after changes)
 if (CMAKE_VERSION VERSION_GREATER 3.20)
@@ -155,30 +123,24 @@ swig_add_library(nodeopenshot
   OUTFILE_DIR "${CMAKE_CURRENT_BINARY_DIR}"
   SOURCES openshot.i)
 
-if (POLICY CMP0078)
-  set(_nodeopenshot_target nodeopenshot)
-else()
-  set(_nodeopenshot_target ${SWIG_MODULE_nodeopenshot_REAL_NAME})
-endif()
-
-target_include_directories(${_nodeopenshot_target} PRIVATE
+target_include_directories(nodeopenshot PRIVATE
   "${NODE_API_INCLUDE_DIR}" "${NODE_ADDON_API_DIR}")
-target_compile_definitions(${_nodeopenshot_target} PRIVATE
+target_compile_definitions(nodeopenshot PRIVATE
   NODE_GYP_MODULE_NAME=openshot BUILDING_NODE_EXTENSION)
 
 ### A Node addon is a loadable module named openshot.node
-set_target_properties(${_nodeopenshot_target} PROPERTIES
+set_target_properties(nodeopenshot PROPERTIES
   PREFIX "" SUFFIX ".node" OUTPUT_NAME "openshot"
   LIBRARY_OUTPUT_DIRECTORY "${NODE_PACKAGE_DIR}")
 
 ### Node-API symbols are provided by the node executable at load time
 if (APPLE)
-  target_link_options(${_nodeopenshot_target} PRIVATE -undefined dynamic_lookup)
+  target_link_options(nodeopenshot PRIVATE -undefined dynamic_lookup)
 elseif (WIN32)
-  target_link_libraries(${_nodeopenshot_target} PRIVATE ${NODE_LIBRARY})
+  target_link_libraries(nodeopenshot PRIVATE ${NODE_LIBRARY})
 endif()
 
-target_link_libraries(${_nodeopenshot_target} PUBLIC openshot)
+target_link_libraries(nodeopenshot PUBLIC openshot)
 
 ############### TYPESCRIPT PACKAGE ################
 set(_ts_sources
@@ -217,7 +179,7 @@ else()
     # Compile package and tests (dist/src, dist/test)
     COMMAND ${NODE_EXECUTABLE} "${_tsc}" -p "${NODE_PACKAGE_DIR}/tsconfig.json"
     DEPENDS
-      ${_nodeopenshot_target}
+      nodeopenshot
       ${_ts_sources} ${_ts_tests}
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate-types.mjs"
       "${CMAKE_CURRENT_SOURCE_DIR}/package.json"
