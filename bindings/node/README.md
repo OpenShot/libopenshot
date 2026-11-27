@@ -31,6 +31,9 @@ t.Clear(); // detach the clip before it can be garbage collected (see Object lif
 - SWIG 4.1 or newer
 - Node.js 18 or newer, with npm
 - CMake 3.14 or newer
+- On Windows (untested): `node.lib` for your Node.js version, from
+  `https://nodejs.org/dist/<version>/win-x64/node.lib`, passed to CMake as
+  `-DNODE_LIBRARY=<path to node.lib>`
 
 In the commands below, `<libopenshot>` is your libopenshot source directory and
 `<build>` is your CMake build directory.

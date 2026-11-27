@@ -69,8 +69,11 @@ if (NOT NODE_API_INCLUDE_DIR OR NOT NODE_ADDON_API_DIR)
   return()
 endif()
 
+# Windows has no lazy symbol lookup, so the addon must link against node.lib
+# (download it from https://nodejs.org/dist/<version>/win-x64/node.lib)
+set(NODE_LIBRARY "" CACHE FILEPATH "node.lib to link the Node.js addon against (Windows only)")
 if (WIN32 AND NOT NODE_LIBRARY)
-  message(WARNING "Node.js bindings on Windows need NODE_LIBRARY (node.lib); skipping")
+  message(WARNING "Node.js bindings on Windows need -DNODE_LIBRARY=<path to node.lib>; skipping")
   return()
 endif()
 
@@ -92,13 +95,19 @@ set_property(SOURCE openshot.i PROPERTY COMPILE_OPTIONS
 set_property(SOURCE openshot.i PROPERTY
   COMPILE_DEFINITIONS $<TARGET_PROPERTY:openshot,COMPILE_DEFINITIONS>)
 
-### Suppress a ton of warnings in the generated SWIG C++ code
-set(SWIG_CXX_FLAGS "-Wno-unused-variable -Wno-unused-function \
-  -Wno-deprecated-copy -Wno-class-memaccess -Wno-cast-function-type \
-  -Wno-unused-parameter -Wno-catch-value -Wno-sign-compare -Wno-ignored-qualifiers \
-  -Wno-unused-label -Wno-unused-but-set-variable")
-separate_arguments(sw_flags UNIX_COMMAND ${SWIG_CXX_FLAGS})
-set_property(SOURCE openshot.i PROPERTY GENERATED_COMPILE_OPTIONS ${sw_flags})
+### Suppress a ton of warnings in the generated SWIG C++ code (GCC / Clang)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set(_swig_cxx_flags
+    -Wno-unused-variable -Wno-unused-function -Wno-deprecated-copy
+    -Wno-class-memaccess -Wno-cast-function-type -Wno-unused-parameter
+    -Wno-catch-value -Wno-sign-compare -Wno-ignored-qualifiers
+    -Wno-unused-label -Wno-unused-but-set-variable)
+  if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Some of the above are GCC-only; don't warn about them
+    list(APPEND _swig_cxx_flags -Wno-unknown-warning-option)
+  endif()
+  set_property(SOURCE openshot.i PROPERTY GENERATED_COMPILE_OPTIONS ${_swig_cxx_flags})
+endif()
 
 ### Take include dirs from target
 set_property(SOURCE openshot.i PROPERTY
@@ -147,7 +156,7 @@ set(_ts_sources
   "${CMAKE_CURRENT_SOURCE_DIR}/src/index.ts"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/iterable.ts"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/loader.ts")
-file(GLOB _ts_tests "${CMAKE_CURRENT_SOURCE_DIR}/test/*.ts")
+file(GLOB _ts_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/*.ts")
 set(_ts_generated "${NODE_PACKAGE_DIR}/src/openshot.ts")
 
 # Reuse bindings/node/node_modules (typescript, @types/node) from the package
