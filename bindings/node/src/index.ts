@@ -63,14 +63,9 @@ for (const name of [
     'PointsVector',
     'FieldVector',
     'MappedFrameVector',
-    'AudioDeviceInfoVector',
     'CameraCaptureModeVector',
     'GpuDeviceVector',
 ]) {
     makeVectorIterable(exportsByName[name]);
 }
 makeMapIterable(exportsByName['MetadataMap']);
-
-/** Deprecated source-compatibility alias (matches the Python bindings). */
-export const ZmqLogger = api.Logger;
-export type ZmqLogger = api.Logger;

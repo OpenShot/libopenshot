@@ -538,9 +538,6 @@ OPENSHOT_NODE_NATIVE(std::map<std::string, int>)
     }
 }
 
-/* Deprecated */
-%template(AudioDeviceInfoVector) std::vector<openshot::AudioDeviceInfo>;
-
 /* Make openshot.Fraction behave like a JS number where it makes sense */
 %extend openshot::Fraction {
     /* Allows `+frac`, `frac * 2`, comparisons, etc. */
