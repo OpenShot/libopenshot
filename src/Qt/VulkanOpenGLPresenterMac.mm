@@ -197,6 +197,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
 VulkanOpenGLPresenter::VulkanOpenGLPresenter(uintptr_t widget) : impl(new Impl(reinterpret_cast<QWidget*>(widget))) {}
 VulkanOpenGLPresenter::~VulkanOpenGLPresenter() = default;
 bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
+    if (width <= 0 || height <= 0)
+        return impl->unavailable("Preview has no drawable area during a dock layout change");
     try { if (impl->draw(x,y,width,height)) { impl->last_failure.clear(); ++impl->native_draws; return true; } }
     catch (const std::exception& error) { impl->last_failure = error.what(); qWarning() << "Mac Vulkan presentation fallback:" << error.what(); }
     impl->fallback(); return false;

@@ -13,6 +13,7 @@
 #include <QOpenGLShaderProgram>
 #include <QPointer>
 #include <QWidget>
+#include <QOpenGLWidget>
 #include <QVariant>
 #include <QDebug>
 #include <QByteArray>
@@ -153,11 +154,36 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
     uint64_t debug_frames = 0;
     std::string debug_geometry;
     SharedTarget target;
+    QMetaObject::Connection context_cleanup;
     bool unavailable(const std::string& reason) { last_failure = reason; return false; }
     explicit Impl(QWidget* value) : widget(value) {
         value->setProperty("openshot_gpu_presenter", QVariant::fromValue(static_cast<QObject*>(this)));
+        if (auto* preview = qobject_cast<QOpenGLWidget*>(value)) {
+            QObject::connect(preview, &QOpenGLWidget::aboutToResize, this, [this, preview]() {
+                if (!target.context || preview->context() != target.context) return;
+                // Qt is about to replace its framebuffer. Retire our external
+                // semaphore/GL work before Qt destroys that render target, even
+                // when AA_ShareOpenGLContexts keeps the context across redocks.
+                preview->makeCurrent();
+                if (QOpenGLContext::currentContext() != target.context) return;
+                if (GpuDebug())
+                    qWarning() << "GPU presentation framebuffer resize:" << preview->size()
+                               << "context=" << target.context.data() << "pending=" << target.pending;
+                target.context->functions()->glFinish();
+                try { waitPending(); }
+                catch (const std::exception& error) {
+                    Logger::Instance()->Log(std::string("GPU presentation resize: ") + error.what(), Logger::LevelWarning);
+                }
+            }, Qt::DirectConnection);
+        }
     }
     ~Impl() override {
+        // The widget is still alive when the editor disposes its presenter.
+        // Imported GL resources must be retired before their Vulkan backing.
+        if (auto* preview = qobject_cast<QOpenGLWidget*>(widget.data())) {
+            if (target.context && preview->context() == target.context)
+                preview->makeCurrent();
+        }
         releaseTarget();
         if (widget) widget->setProperty("openshot_gpu_presenter", QVariant());
     }
@@ -202,10 +228,18 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
     // OpenGL objects are deleted only while their context is current; otherwise
     // they are released with that context.
     void releaseTarget() {
+        QObject::disconnect(context_cleanup);
+        context_cleanup = {};
+        auto* context = QOpenGLContext::currentContext();
+        if (target.context && context == target.context) {
+            // A Vulkan fence covers the buffer handoff, but not all GL/Qt work
+            // using the imported objects. Finish that work before freeing the
+            // external allocation, especially across resize/redock transitions.
+            context->functions()->glFinish();
+        }
         if (target.device) {
             try { waitPending(); } catch (const std::exception&) { vkDeviceWaitIdle(target.device); }
         }
-        auto* context = QOpenGLContext::currentContext();
         if (target.context && context == target.context) {
             auto gl = context->functions();
             if (target.vertex_array) context->extraFunctions()->glDeleteVertexArrays(1, &target.vertex_array);
@@ -262,6 +296,15 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         if (!target.device_ref) throw std::bad_alloc();
         target.device = vk->act_dev;
         target.context = context;
+        context_cleanup = QObject::connect(context, &QOpenGLContext::aboutToBeDestroyed,
+            this, [this]() {
+                // Floating/redocking a QOpenGLWidget can replace its context.
+                // Clean up while that context still exists, not on a later Draw
+                // after QPointer has become null and GL imports are orphaned.
+                if (auto* preview = qobject_cast<QOpenGLWidget*>(widget.data()))
+                    preview->makeCurrent();
+                releaseTarget();
+            }, Qt::DirectConnection);
         target.width = width;
         target.height = height;
         target.family = VulkanComputeQueueFamily(vk);
@@ -482,6 +525,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         };
         auto context = QOpenGLContext::currentContext();
         if (!context) return unavailable("No current Qt OpenGL context");
+        if (auto* preview = qobject_cast<QOpenGLWidget*>(widget.data())) {
+            if (preview->context() != context || !preview->isValid() ||
+                preview->width() <= 0 || preview->height() <= 0 || !preview->defaultFramebufferObject())
+                return unavailable("Preview OpenGL framebuffer is unavailable during a dock layout change");
+        }
         if (logged_context != context) {
             auto text = [&](GLenum name) {
                 const auto* value = context->functions()->glGetString(name);
@@ -792,6 +840,10 @@ VulkanOpenGLPresenter::VulkanOpenGLPresenter(uintptr_t widget)
     : impl(new Impl(reinterpret_cast<QWidget*>(widget))) {}
 VulkanOpenGLPresenter::~VulkanOpenGLPresenter() = default;
 bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
+    // There is nowhere to display a CPU fallback either. Keep the GPU frame so
+    // expanding a collapsed dock can present it without a readback.
+    if (width <= 0 || height <= 0)
+        return impl->unavailable("Preview has no drawable area during a dock layout change");
     try {
         if (impl->draw(x, y, width, height)) {
             impl->last_failure.clear();

@@ -18,6 +18,9 @@
 #include <QPainter>
 #include <QThread>
 #include <QDebug>
+#include <QDockWidget>
+#include <QMainWindow>
+#include <QPointer>
 extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
@@ -94,6 +97,104 @@ struct Frames {
     }
 };
 }
+
+namespace {
+void CheckDockLifecycle(bool sharedContexts) {
+    if (!openshot::VulkanRenderingEnabled()) {
+        WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
+        return;
+    }
+    const auto platform = qgetenv("QT_QPA_PLATFORM");
+    if (platform == "offscreen" || platform == "minimal") {
+        WARN("Skipping Vulkan test: presentation needs a native OpenGL display");
+        return;
+    }
+#ifdef __linux__
+    if (!qEnvironmentVariableIsSet("DISPLAY") && !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")) {
+        WARN("Skipping Vulkan test: presentation needs a display with OpenGL");
+        return;
+    }
+#endif
+    Frames data;
+    if (openshot::CreateSharedVulkanDevice(&data.device) < 0) {
+        WARN("Skipping Vulkan test: no Vulkan device is available");
+        return;
+    }
+#ifdef _WIN32
+    if (!qEnvironmentVariableIsSet("QT_OPENGL")) qputenv("QT_OPENGL", "desktop");
+#endif
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts, sharedContexts);
+    int argc = 1;
+    char name[] = "vulkan-dock-lifecycle";
+    char* argv[] = {name, nullptr};
+    QApplication app(argc, argv);
+    QMainWindow window;
+    QDockWidget dock("Video Preview", &window);
+    Preview preview;
+    dock.setWidget(&preview);
+    window.addDockWidget(Qt::TopDockWidgetArea, &dock);
+    window.resize(400, 300);
+    window.show();
+    QCoreApplication::processEvents();
+    auto* context = preview.context();
+    if (!context
+#ifdef _WIN32
+        || !context->hasExtension("GL_EXT_memory_object_win32") || !context->hasExtension("GL_EXT_semaphore_win32")
+#elif !defined(__APPLE__)
+        || !context->hasExtension("GL_EXT_memory_object_fd") || !context->hasExtension("GL_EXT_semaphore_fd")
+#endif
+    ) {
+        WARN("Skipping Vulkan test: OpenGL lacks Vulkan memory/semaphore interop");
+        return;
+    }
+    const auto readbacks = openshot::VulkanFrameReadbackCount();
+    for (int i = 0; i < 12; ++i) {
+        INFO("dock cycle=" << i << "; shared contexts=" << sharedContexts);
+        // Replacing the source size also replaces the imported presentation
+        // buffer while the previous frame's GL work may still be in flight.
+        QImage artwork(64 + (i % 2) * 32, 64, QImage::Format_RGBA8888_Premultiplied);
+        artwork.fill(Qt::red);
+        auto frame = std::make_shared<openshot::Frame>();
+        frame->AddDeferredImage(openshot::UploadVulkanImage(artwork));
+        REQUIRE(frame->GetDeferredImage());
+        preview.presenter.Present(frame);
+        preview.grabFramebuffer();
+        REQUIRE(preview.nativeDraw);
+        QPointer<QOpenGLContext> dockedContext = preview.context();
+        dock.setFloating(true);
+        QCoreApplication::processEvents();
+        if (sharedContexts)
+            CHECK(preview.context() == dockedContext);
+        else
+            CHECK(dockedContext.isNull());
+        preview.grabFramebuffer();
+        REQUIRE(preview.nativeDraw);
+        preview.setFixedHeight(0);
+        QCoreApplication::processEvents();
+        CHECK_FALSE(preview.presenter.Draw(0, 0, 100, 0));
+        dock.setFloating(false);
+        preview.setMinimumHeight(0);
+        preview.setMaximumHeight(QWIDGETSIZE_MAX);
+        window.resize(400 + i * 2, 300 + i * 2);
+        QCoreApplication::processEvents();
+        auto image = preview.grabFramebuffer();
+        INFO(preview.presenter.FallbackReason());
+        REQUIRE(preview.nativeDraw);
+        REQUIRE_FALSE(image.isNull());
+        CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::red));
+    }
+    CHECK(openshot::VulkanFrameReadbackCount() == readbacks);
+}
+}
+
+TEST_CASE("Vulkan preview survives floating and collapsed docks with shared contexts", "[vulkan][presentation][dock-lifecycle]") {
+    CheckDockLifecycle(true);
+}
+
+TEST_CASE("Vulkan preview survives dock context replacement", "[vulkan][presentation][dock-lifecycle]") {
+    CheckDockLifecycle(false);
+}
+
 TEST_CASE("Vulkan presentation keeps image on GPU and preserves Qt overlays", "[vulkan][presentation]") {
     // CTest reports "Skipping Vulkan test:" as skipped; see tests/CMakeLists.txt.
     if (!openshot::VulkanRenderingEnabled()) {
