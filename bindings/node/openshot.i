@@ -358,6 +358,11 @@ bool UnwrapShared(Napi::Env env, Napi::Value value, swig_type_info *info, std::s
 
     // A JS-owned object (e.g. `new Frame()`): hand ownership to a shared_ptr.
     // Otherwise (borrowed raw pointer), share it without taking ownership.
+    // The borrowed case is not reachable today: libopenshot returns Frame and
+    // AudioBuffer only as shared_ptr. If an API ever returns one as a raw
+    // pointer, C++ could keep this non-owning shared_ptr (e.g. in a cache)
+    // after the real owner frees the object, so it would need a lifetime
+    // rule like those in README.md "Object lifetimes".
     SWIG_NAPI_ObjectWrap_inst *ow = Napi::ObjectWrap<SWIG_NAPI_ObjectWrap_inst>::Unwrap(obj);
     if (ow && ow->owned) {
         ow->owned = false;
