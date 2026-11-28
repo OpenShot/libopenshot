@@ -65,6 +65,10 @@ test('Fraction behaves like a number', () => {
     // std::pair / std::vector / std::map constructor overloads
     assert.equal(new Fraction([24, 1]).ToInt(), 24);
     assert.equal(new Fraction({ num: 25, den: 1 }).ToInt(), 25);
+    // integers in containers must be whole numbers in range (no overload matches)
+    assert.throws(() => new Fraction([24.5, 1]), /Illegal arguments/);
+    assert.throws(() => new Fraction({ num: NaN, den: 1 }), /Illegal arguments/);
+    assert.throws(() => new Fraction([2 ** 31, 1]), /Illegal arguments/);
 });
 
 test('reader frames are typed Frame objects with pixel Buffers', () => {

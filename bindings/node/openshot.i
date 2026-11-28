@@ -180,6 +180,8 @@ class QWidget;
  * - openshot_node::ByteBuffer: copied into a Node Buffer.
  * ========================================================================= */
 %{
+#include <cmath>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -207,9 +209,20 @@ template <class T>
 struct Conv<T, typename std::enable_if<std::is_arithmetic<T>::value && !std::is_same<T, bool>::value>::type> {
     static Napi::Value ToJS(Napi::Env env, T v) { return Napi::Number::New(env, static_cast<double>(v)); }
     static bool Check(const Napi::Value &v) { return v.IsNumber(); }
+    /* Rejects values T cannot hold (out of range, or not a whole number for
+       integer types) instead of converting them with undefined behaviour */
     static bool FromJS(const Napi::Value &v, T &out) {
         if (!v.IsNumber()) return false;
-        out = static_cast<T>(v.As<Napi::Number>().DoubleValue());
+        const double d = v.As<Napi::Number>().DoubleValue();
+        const double lowest = static_cast<double>(std::numeric_limits<T>::lowest());
+        const double max = static_cast<double>(std::numeric_limits<T>::max());
+        if (std::is_integral<T>::value) {
+            // max + 1 is exact for small types and rounds to 2^N for 64-bit ones
+            if (!std::isfinite(d) || d != std::trunc(d) || d < lowest || d >= max + 1.0) return false;
+        } else if (std::isfinite(d) && (d < lowest || d > max)) {
+            return false;
+        }
+        out = static_cast<T>(d);
         return true;
     }
 };
