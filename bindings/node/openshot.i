@@ -558,6 +558,14 @@ OPENSHOT_NODE_NATIVE(std::map<std::string, int>)
     }
 }
 
+%{
+namespace openshot_node {
+inline std::map<std::string, int> FractionMap(const openshot::Fraction &f) {
+    return {{"num", f.num}, {"den", f.den}};
+}
+}
+%}
+
 /* Make openshot.Fraction behave like a JS number where it makes sense */
 %extend openshot::Fraction {
     /* Allows `+frac`, `frac * 2`, comparisons, etc. */
@@ -570,17 +578,12 @@ OPENSHOT_NODE_NATIVE(std::map<std::string, int>)
         return result.str();
     }
     std::map<std::string, int> GetMap() {
-        std::map<std::string, int> map1;
-        map1.insert({"num", $self->num});
-        map1.insert({"den", $self->den});
-        return map1;
+        return openshot_node::FractionMap(*$self);
     }
     /* JSON.stringify(frac) => {"den":1,"num":30} */
     std::map<std::string, int> toJSON(const std::string& key = "") {
-        std::map<std::string, int> map1;
-        map1.insert({"num", $self->num});
-        map1.insert({"den", $self->den});
-        return map1;
+        (void) key;  // JSON.stringify passes the property name; not needed
+        return openshot_node::FractionMap(*$self);
     }
 }
 
@@ -605,13 +608,19 @@ OPENSHOT_NODE_NATIVE(std::map<std::string, int>)
 /* Qt text rendering (QtHtmlReader, QtTextReader, Caption) needs a
    QGuiApplication. Python scripts create one with PyQt; Node has no Qt, so
    this creates one if none exists. It is never destroyed and its event loop
-   is never run. Returns true if an application was created by this call. */
+   is never run. Returns true if an application was created by this call, and
+   false if a QGuiApplication (or QApplication) already exists. Throws if a
+   non-GUI QCoreApplication exists, since Qt allows only one application. */
 %{
 #include <QGuiApplication>
 %}
 %inline %{
 bool InitQtApplication() {
-    if (QCoreApplication::instance()) return false;
+    if (QCoreApplication *app = QCoreApplication::instance()) {
+        if (qobject_cast<QGuiApplication *>(app)) return false;
+        throw std::runtime_error(
+            "a non-GUI QCoreApplication already exists; Qt text rendering needs a QGuiApplication");
+    }
     static int argc = 1;
     static char arg0[] = "node";
     static char* argv[] = {arg0, nullptr};
