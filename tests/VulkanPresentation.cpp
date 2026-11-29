@@ -11,6 +11,7 @@
 #include "GpuDevices.h"
 #include "Qt/VideoRenderer.h"
 #include "Qt/VulkanOpenGLPresenter.h"
+#include "Qt/VulkanPresentationSupport.h"
 #include <QApplication>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
@@ -31,6 +32,8 @@ public:
     openshot::VulkanOpenGLPresenter presenter{reinterpret_cast<uintptr_t>(this)};
     bool nativeDraw = false;
     bool textureStatePreserved = false;
+    bool unpackStatePreserved = true;
+    bool noGlErrors = true;
     void initializeGL() override {
         auto* current = context();
         typedef const GLubyte* (APIENTRYP GetString)(GLenum);
@@ -61,7 +64,36 @@ public:
 #endif
         gl->glActiveTexture(GL_TEXTURE1);
         gl->glBindTexture(GL_TEXTURE_2D, qtTextures[1]);
+#ifndef __APPLE__
+        // A different Qt/native painter may leave a PBO and pixel offsets set.
+        // Exercise initial allocation and later uploads with that inherited state.
+        GLuint qtUnpack = 0;
+        gl->glGenBuffers(1, &qtUnpack);
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, qtUnpack);
+        gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, 16, nullptr, GL_STREAM_DRAW);
+        gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 8);
+        gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 256);
+        gl->glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+        gl->glPixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+#endif
         nativeDraw = presenter.Draw(0, 0, width() * devicePixelRatioF(), height() * devicePixelRatioF());
+        noGlErrors = gl->glGetError() == GL_NO_ERROR;
+#ifndef __APPLE__
+        GLint unpack = 0, alignment = 0, rowLength = 0, skipRows = 0, skipPixels = 0;
+        gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+        gl->glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+        gl->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+        gl->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+        gl->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+        unpackStatePreserved = unpack == GLint(qtUnpack) && alignment == 8 && rowLength == 256 &&
+                               skipRows == 1 && skipPixels == 1;
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        gl->glDeleteBuffers(1, &qtUnpack);
+        gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        gl->glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        gl->glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+#endif
         GLint active = 0, binding = 0, otherBinding = 0;
         gl->glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
         gl->glActiveTexture(GL_TEXTURE1);
@@ -99,7 +131,7 @@ struct Frames {
 }
 
 namespace {
-void CheckDockLifecycle(bool sharedContexts) {
+void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullptr) {
     if (!openshot::VulkanRenderingEnabled()) {
         WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
         return;
@@ -159,6 +191,24 @@ void CheckDockLifecycle(bool sharedContexts) {
         REQUIRE(frame->GetDeferredImage());
         preview.presenter.Present(frame);
         preview.grabFramebuffer();
+        CHECK(preview.unpackStatePreserved);
+        CHECK(preview.noGlErrors);
+        if (expectedFailure) {
+            CHECK_FALSE(preview.nativeDraw);
+            CHECK(preview.presenter.NativeDraws() == 0);
+            CHECK(preview.presenter.FallbackFrames() == 1);
+            CHECK(preview.presenter.FallbackReason().find(expectedFailure) != std::string::npos);
+            CHECK(openshot::VulkanFrameReadbackCount() > readbacks);
+            auto fallback = frame->GetImage();
+            REQUIRE_FALSE(fallback->isNull());
+            CHECK(fallback->pixelColor(fallback->width() / 2, fallback->height() / 2) == QColor(Qt::red));
+            // A second paint must not retry a broken handoff or block forever.
+            preview.grabFramebuffer();
+            CHECK_FALSE(preview.nativeDraw);
+            CHECK(preview.presenter.FallbackFrames() == 1);
+            CHECK(preview.unpackStatePreserved);
+            return;
+        }
         REQUIRE(preview.nativeDraw);
         QPointer<QOpenGLContext> dockedContext = preview.context();
         dock.setFloating(true);
@@ -181,6 +231,8 @@ void CheckDockLifecycle(bool sharedContexts) {
         INFO(preview.presenter.FallbackReason());
         REQUIRE(preview.nativeDraw);
         REQUIRE_FALSE(image.isNull());
+        CHECK(preview.unpackStatePreserved);
+        CHECK(preview.noGlErrors);
         CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::red));
     }
     CHECK(openshot::VulkanFrameReadbackCount() == readbacks);
@@ -194,6 +246,68 @@ TEST_CASE("Vulkan preview survives floating and collapsed docks with shared cont
 TEST_CASE("Vulkan preview survives dock context replacement", "[vulkan][presentation][dock-lifecycle]") {
     CheckDockLifecycle(false);
 }
+
+TEST_CASE("Vulkan presentation validates external export capabilities", "[vulkan][presentation]") {
+    VkExternalBufferProperties buffer{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    buffer.externalMemoryProperties.externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    buffer.externalMemoryProperties.compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkExternalSemaphoreProperties semaphore{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    semaphore.externalSemaphoreFeatures = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+    semaphore.compatibleHandleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    const auto validate = [&]() {
+        return openshot::presentation::CheckExports(buffer, semaphore,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT);
+    };
+    SECTION("exportable compatible resources need no dedicated allocation") {
+        CHECK_FALSE(validate());
+    }
+    SECTION("dedicated-only export is honored") {
+        buffer.externalMemoryProperties.externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+        CHECK(validate());
+    }
+    SECTION("import-only memory cannot be exported") {
+        buffer.externalMemoryProperties.externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+        CHECK_THROWS_AS(validate(), std::runtime_error);
+    }
+    SECTION("incompatible memory handle is rejected") {
+        buffer.externalMemoryProperties.compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        CHECK_THROWS_AS(validate(), std::runtime_error);
+    }
+    SECTION("import-only semaphore cannot be exported") {
+        semaphore.externalSemaphoreFeatures = VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+        CHECK_THROWS_AS(validate(), std::runtime_error);
+    }
+    SECTION("incompatible semaphore handle is rejected") {
+        semaphore.compatibleHandleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        CHECK_THROWS_AS(validate(), std::runtime_error);
+    }
+}
+
+#ifndef __APPLE__
+TEST_CASE("Vulkan preview falls back after an OpenGL import error", "[vulkan][presentation][handoff-failure]") {
+    qputenv("OPENSHOT_PRESENTATION_TEST", "import-error");
+    CheckDockLifecycle(true, "import memory");
+    qunsetenv("OPENSHOT_PRESENTATION_TEST");
+}
+
+TEST_CASE("Vulkan preview falls back after an OpenGL wait error", "[vulkan][presentation][handoff-failure]") {
+    qputenv("OPENSHOT_PRESENTATION_TEST", "wait-error");
+    CheckDockLifecycle(true, "Wait for Vulkan presentation semaphore");
+    qunsetenv("OPENSHOT_PRESENTATION_TEST");
+}
+
+TEST_CASE("Vulkan preview falls back after an OpenGL upload error", "[vulkan][presentation][handoff-failure]") {
+    qputenv("OPENSHOT_PRESENTATION_TEST", "upload-error");
+    CheckDockLifecycle(true, "Upload presentation texture");
+    qunsetenv("OPENSHOT_PRESENTATION_TEST");
+}
+
+TEST_CASE("Vulkan preview falls back after an OpenGL signal error", "[vulkan][presentation][handoff-failure]") {
+    qputenv("OPENSHOT_PRESENTATION_TEST", "signal-error");
+    CheckDockLifecycle(true, "Signal OpenGL presentation semaphore");
+    qunsetenv("OPENSHOT_PRESENTATION_TEST");
+}
+#endif
 
 TEST_CASE("Vulkan presentation keeps image on GPU and preserves Qt overlays", "[vulkan][presentation]") {
     // CTest reports "Skipping Vulkan test:" as skipped; see tests/CMakeLists.txt.
