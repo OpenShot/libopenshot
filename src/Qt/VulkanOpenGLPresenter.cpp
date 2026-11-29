@@ -1,5 +1,3 @@
-#include <QVector2D>
-#include "PreviewCheckerboard.h"
 // Copyright (c) 2026 OpenShot Studios, LLC
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifdef _WIN32
@@ -9,6 +7,8 @@
 // Platform declarations must be enabled before any header includes vulkan.h.
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
+#include <QVector2D>
+#include "PreviewCheckerboard.h"
 #include "VulkanOpenGLPresenter.h"
 #include "VulkanPresentationSupport.h"
 #include "VideoRenderer.h"
