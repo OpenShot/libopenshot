@@ -238,6 +238,29 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         value->setProperty("openshot_gpu_presenter", QVariant::fromValue(static_cast<QObject*>(this)));
         if (GpuDebug()) value->installEventFilter(this);
         if (auto* preview = qobject_cast<QOpenGLWidget*>(value)) {
+            QObject::connect(preview, &QOpenGLWidget::aboutToCompose, this, [this, preview]() {
+                if (!target.pending || !target.context || preview->context() != target.context) return;
+                // Qt normally only flushes when sharing the widget texture with
+                // its window compositor. Retire our external Vulkan/GL handoff
+                // before that context starts its own uploads/draws. This runs
+                // after paintGL's QPainter has finished, even on paused/UI-only
+                // repaints, and does not copy pixels through system memory.
+                QPointer<QOpenGLContext> previous = QOpenGLContext::currentContext();
+                auto* previousSurface = previous ? previous->surface() : nullptr;
+                const bool switchContext = previous != target.context;
+                if (switchContext) preview->makeCurrent();
+                if (QOpenGLContext::currentContext() == target.context) {
+                    target.context->functions()->glFinish();
+                    try { waitPending(); }
+                    catch (const std::exception& error) {
+                        Logger::Instance()->Log(std::string("GPU presentation composition: ") + error.what(), Logger::LevelWarning);
+                    }
+                }
+                if (switchContext) {
+                    if (previous && previousSurface) previous->makeCurrent(previousSurface);
+                    else preview->doneCurrent();
+                }
+            }, Qt::DirectConnection);
             QObject::connect(preview, &QOpenGLWidget::aboutToResize, this, [this, preview]() {
                 if (!target.context || preview->context() != target.context) return;
                 // Qt is about to replace its framebuffer. Retire our external

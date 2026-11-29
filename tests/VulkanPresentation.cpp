@@ -15,6 +15,7 @@
 #include <QApplication>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
+#include <QOpenGLExtraFunctions>
 #include <QOpenGLWidget>
 #include <QPainter>
 #include <QThread>
@@ -22,6 +23,7 @@
 #include <QDockWidget>
 #include <QMainWindow>
 #include <QPointer>
+#include <QMenu>
 extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
@@ -37,6 +39,9 @@ public:
     bool noGlErrors = true;
     int cpuDeliveries = 0;
     QImage cpuImage;
+    bool checkComposition = false;
+    bool compositionCompleted = true;
+    GLsync compositionFence = nullptr;
 public slots:
     void present(QImage image) {
         // Match VideoWidget::present, including clearing the retained GPU frame.
@@ -127,6 +132,12 @@ public:
         painter.endNativePainting();
         if (!nativeDraw && !cpuImage.isNull()) painter.drawImage(rect(), cpuImage);
         painter.fillRect(QRect(0, 0, 20, 20), Qt::green);
+        if (checkComposition) {
+            painter.end();
+            auto* extra = context()->extraFunctions();
+            if (compositionFence) extra->glDeleteSync(compositionFence);
+            compositionFence = extra->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
     }
 };
 struct Frames {
@@ -144,7 +155,8 @@ struct Frames {
 }
 
 namespace {
-void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullptr, bool cpuTransitions = false) {
+void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullptr, bool cpuTransitions = false,
+                        bool uiTransitions = false) {
     if (!openshot::VulkanRenderingEnabled()) {
         WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
         return;
@@ -175,7 +187,15 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
     QApplication app(argc, argv);
     QMainWindow window;
     QDockWidget dock("Video Preview", &window);
+    dock.setObjectName("preview");
     Preview preview;
+    preview.checkComposition = uiTransitions;
+    QDockWidget otherDock("Other", &window);
+    otherDock.setObjectName("other");
+    if (uiTransitions) {
+        otherDock.setWidget(new QWidget);
+        window.addDockWidget(Qt::BottomDockWidgetArea, &otherDock);
+    } else otherDock.hide();
     dock.setWidget(&preview);
     window.addDockWidget(Qt::TopDockWidgetArea, &dock);
     window.resize(400, 300);
@@ -193,6 +213,23 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
         return;
     }
     const auto readbacks = openshot::VulkanFrameReadbackCount();
+    int compositions = 0;
+    QObject::connect(&preview, &QOpenGLWidget::aboutToCompose, [&]() {
+        ++compositions;
+        // The presenter's earlier-connected slot must finish the producer
+        // context before Qt starts composition. Query without waiting here.
+        if (uiTransitions && preview.nativeDraw && preview.compositionFence) {
+            auto* current = QOpenGLContext::currentContext();
+            if (!current || (current != preview.context() && !QOpenGLContext::areSharing(current, preview.context()))) {
+                preview.compositionCompleted = false;
+                return;
+            }
+            GLint status = GL_UNSIGNALED;
+            current->extraFunctions()->glGetSynciv(
+                preview.compositionFence, GL_SYNC_STATUS, 1, nullptr, &status);
+            preview.compositionCompleted = preview.compositionCompleted && status == GL_SIGNALED;
+        }
+    });
     for (int i = 0; i < 12; ++i) {
         INFO("dock cycle=" << i << "; shared contexts=" << sharedContexts);
         // Replacing the source size also replaces the imported presentation
@@ -239,6 +276,33 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
             return;
         }
         REQUIRE(preview.nativeDraw);
+        if (uiTransitions) {
+            const auto savedLayout = window.saveState();
+            // Keep the same paused frame while exercising top-level composition,
+            // which grabFramebuffer alone does not cover.
+            window.tabifyDockWidget(&dock, &otherDock);
+            otherDock.raise();
+            QCoreApplication::processEvents();
+            dock.raise();
+            QCoreApplication::processEvents();
+            QMenu menu(&window);
+            menu.addAction("Preview menu");
+            menu.popup(window.mapToGlobal(QPoint(30, 30)));
+            QCoreApplication::processEvents();
+            menu.hide();
+            window.hide();
+            QCoreApplication::processEvents();
+            window.show();
+            window.activateWindow();
+            REQUIRE(window.restoreState(savedLayout));
+            window.repaint();
+            QCoreApplication::processEvents();
+            auto pausedImage = preview.grabFramebuffer();
+            REQUIRE(preview.nativeDraw);
+            CHECK(preview.noGlErrors);
+            CHECK(pausedImage.pixelColor(pausedImage.width() / 2, pausedImage.height() / 2) == QColor(Qt::red));
+            continue;
+        }
         QPointer<QOpenGLContext> dockedContext = preview.context();
         dock.setFloating(true);
         QCoreApplication::processEvents();
@@ -285,6 +349,14 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
         }
     }
     CHECK(openshot::VulkanFrameReadbackCount() == readbacks);
+    if (uiTransitions) {
+        CHECK(compositions > 0);
+        CHECK(preview.compositionCompleted);
+        preview.makeCurrent();
+        if (preview.compositionFence) preview.context()->extraFunctions()->glDeleteSync(preview.compositionFence);
+        preview.compositionFence = nullptr;
+        preview.doneCurrent();
+    }
 }
 }
 
@@ -295,6 +367,14 @@ TEST_CASE("Vulkan preview survives floating and collapsed docks with shared cont
 TEST_CASE("Vulkan preview survives dock context replacement", "[vulkan][presentation][dock-lifecycle]") {
     CheckDockLifecycle(false);
 }
+
+#ifndef __APPLE__
+// The external Vulkan/OpenGL handoff is used on Windows/Linux. macOS uses
+// the separate Metal/IOSurface presenter and does not install this boundary.
+TEST_CASE("Vulkan preview survives paused tab, menu and window composition changes", "[vulkan][presentation][dock-lifecycle]") {
+    CheckDockLifecycle(true, nullptr, false, true);
+}
+#endif
 
 TEST_CASE("Vulkan preview discards stale CPU callbacks and survives fallback exposure changes", "[vulkan][presentation][dock-lifecycle]") {
     CheckDockLifecycle(true, nullptr, true);
