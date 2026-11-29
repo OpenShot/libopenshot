@@ -25,6 +25,7 @@
     X(vkEnumeratePhysicalDevices) X(vkFlushMappedMemoryRanges) X(vkFreeMemory) \
     X(vkGetBufferMemoryRequirements) X(vkGetBufferMemoryRequirements2) \
     X(vkGetDeviceProcAddr) X(vkGetDeviceQueue) X(vkGetPhysicalDeviceMemoryProperties) \
+    X(vkGetPhysicalDeviceExternalBufferProperties) X(vkGetPhysicalDeviceExternalSemaphoreProperties) \
     X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkInvalidateMappedMemoryRanges) \
     X(vkMapMemory) X(vkQueueSubmit) X(vkResetFences) X(vkUnmapMemory) \
