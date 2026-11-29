@@ -518,7 +518,21 @@ TEST_CASE("Preview checkerboard shader composites premultiplied alpha in one dra
     QOffscreenSurface surface;
     surface.setFormat(context.format());
     surface.create();
-    REQUIRE(context.makeCurrent(&surface));
+    if (!surface.isValid() || !context.makeCurrent(&surface)) {
+        WARN("Skipping Vulkan test: checkerboard needs a current OpenGL surface");
+        return;
+    }
+    // Windows GDI Generic can create a context but only implements OpenGL
+    // 1.1. Match the preview widget's minimum and check optional FBO support
+    // before constructing shader or framebuffer resources.
+    if (context.format().version() < qMakePair(2, 0) ||
+        !QOpenGLShaderProgram::hasOpenGLShaderPrograms(&context) ||
+        !QOpenGLFramebufferObject::hasOpenGLFramebufferObjects()) {
+        WARN("Skipping Vulkan test: checkerboard needs OpenGL 2.0 shaders and framebuffer objects");
+        return;
+    }
+    INFO("checkerboard OpenGL " << context.format().majorVersion() << "."
+         << context.format().minorVersion() << ", OpenGL ES=" << context.isOpenGLES());
     QOpenGLFunctions* gl = context.functions();
     QOpenGLFramebufferObject target(64, 64);
     REQUIRE(target.bind());
