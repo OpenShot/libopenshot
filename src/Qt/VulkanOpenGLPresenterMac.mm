@@ -1,3 +1,4 @@
+#include "PreviewCheckerboard.h"
 // Copyright (c) 2026 OpenShot Studios, LLC
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #define GL_SILENCE_DEPRECATION
@@ -67,6 +68,9 @@ bool SameDevice(CGLContextObj context, uint64_t registry) {
 }
 }
 struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
+    bool checker_enabled = false;
+    float checker_size = 16.0f;
+
     QPointer<QWidget> widget;
     std::shared_ptr<Frame> frame;
     std::shared_ptr<const VulkanFrameImage> display_surface;
@@ -141,11 +145,14 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             "#version 120\nattribute vec2 vertex;varying vec2 uv;void main(){uv=vec2((vertex.x+1.0)*0.5,(1.0-vertex.y)*0.5);gl_Position=vec4(vertex,0,1);}";
         // CGL's supported 32-bit IOSurface view is BGRA. Our compositor stores
         // RGBA bytes, so undo the view's red/blue interpretation in the sampler.
-        const char* fragment = core ?
-            "#version 150\nuniform sampler2DRect video;uniform vec2 size;in vec2 uv;out vec4 color;void main(){color=texture(video,uv*size).bgra;}" :
-            "#version 120\n#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect video;uniform vec2 size;varying vec2 uv;void main(){gl_FragColor=texture2DRect(video,uv*size).bgra;}";
+        const std::string fragment = std::string(core ?
+            "#version 150\nuniform sampler2DRect video;uniform vec2 size;in vec2 uv;out vec4 color;\n" :
+            "#version 120\n#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect video;uniform vec2 size;varying vec2 uv;\n") +
+            PreviewCheckerboardShader() + (core ?
+            "void main(){color=preview_checkerboard(texture(video,uv*size).bgra);}" :
+            "void main(){gl_FragColor=preview_checkerboard(texture2DRect(video,uv*size).bgra);}");
         if (!program.addShaderFromSourceCode(QOpenGLShader::Vertex, vertex) ||
-            !program.addShaderFromSourceCode(QOpenGLShader::Fragment, fragment) || !program.link())
+            !program.addShaderFromSourceCode(QOpenGLShader::Fragment, fragment.c_str()) || !program.link())
             throw std::runtime_error(program.log().toStdString());
         GLuint texture = 0, buffer = 0, vao = 0;
         GLint oldViewport[4], oldVao = 0;
@@ -174,6 +181,9 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             gl->glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
             if (!program.bind()) throw std::runtime_error("Bind Mac presentation shader");
             program.setUniformValue("video", 0);
+            program.setUniformValue("checker_enabled", checker_enabled);
+            program.setUniformValue("checker_size", checker_size);
+            program.setUniformValue("checker_origin", QVector2D(x, y + height));
             program.setUniformValue("size", QVector2D(source->width, source->height));
             const int attribute = program.attributeLocation("vertex");
             program.enableAttributeArray(attribute); program.setAttributeBuffer(attribute, GL_FLOAT, 0, 2);
@@ -196,6 +206,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
 };
 VulkanOpenGLPresenter::VulkanOpenGLPresenter(uintptr_t widget) : impl(new Impl(reinterpret_cast<QWidget*>(widget))) {}
 VulkanOpenGLPresenter::~VulkanOpenGLPresenter() = default;
+void VulkanOpenGLPresenter::SetCheckerboard(bool enabled, float square_size) {
+    impl->checker_enabled = enabled;
+    impl->checker_size = square_size > 0.0f ? square_size : 16.0f;
+}
+
 bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
     try { if (impl->draw(x,y,width,height)) { impl->last_failure.clear(); ++impl->native_draws; return true; } }
     catch (const std::exception& error) { impl->last_failure = error.what(); qWarning() << "Mac Vulkan presentation fallback:" << error.what(); }

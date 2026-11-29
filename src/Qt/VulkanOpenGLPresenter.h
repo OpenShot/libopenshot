@@ -13,6 +13,8 @@ public:
     explicit VulkanOpenGLPresenter(uintptr_t widget);
     ~VulkanOpenGLPresenter();
     bool Draw(int x, int y, int width, int height);
+    /// Screen-space checkerboard, applied only during presentation.
+    void SetCheckerboard(bool enabled, float square_size = 16.0f);
     int Width() const;
     int Height() const;
     void Clear();

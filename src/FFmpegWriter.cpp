@@ -449,17 +449,28 @@ void FFmpegWriter::SetOption(StreamType stream, std::string name, std::string va
         if (name == "preserve_alpha") {
             if (stream == VIDEO_STREAM && (value == "1" || value == "true")) {
                 const AVCodec* codec = avcodec_find_encoder_by_name(info.vcodec.c_str());
-                if (codec) {
+                bool found_alpha = false;
+                if (codec && codec->id == AV_CODEC_ID_GIF) {
+                    c->pix_fmt = AV_PIX_FMT_PAL8;
+                    av_opt_set(c->priv_data, "gifflags", "0", 0);
+                    found_alpha = true;
+                } else if (codec) {
                     if (const auto* formats = ffmpeg_codec_pix_fmts(codec, c)) {
                         for (const auto* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
                             const auto* descriptor = av_pix_fmt_desc_get(*format);
                             if (descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA)) {
                                 c->pix_fmt = *format;
-                                break;
+                                found_alpha = true;
+                                // Preserve RGB exactly for lossless FFV1 instead of
+                                // choosing its first (chroma-subsampled) alpha format.
+                                if (codec->id != AV_CODEC_ID_FFV1 || *format == AV_PIX_FMT_BGRA)
+                                    break;
                             }
                         }
                     }
                 }
+                if (!found_alpha)
+                    throw InvalidOptions("The selected encoder cannot preserve transparency.", path);
             }
         }
         else if (name == "g")
@@ -1306,8 +1317,8 @@ void FFmpegWriter::WriteTrailer() {
 
 // Flush encoders
 void FFmpegWriter::flush_encoders() {
-	if (info.has_audio && audio_codec_ctx && AV_GET_CODEC_TYPE(audio_st) == AVMEDIA_TYPE_AUDIO && AV_GET_CODEC_ATTRIBUTES(audio_st, audio_codec_ctx)->frame_size <= 1)
-		return;
+    // PCM has no delayed audio, but video encoders can still hold frames.
+    // Decide whether to drain each stream independently below.
 #if (LIBAVFORMAT_VERSION_MAJOR < 58)
 	// FFmpeg < 4.0
 	if (info.has_video && video_codec_ctx && AV_GET_CODEC_TYPE(video_st) == AVMEDIA_TYPE_VIDEO && (oc->oformat->flags & AVFMT_RAWPICTURE) && AV_FIND_DECODER_CODEC_ID(video_st) == AV_CODEC_ID_RAWVIDEO)
@@ -2863,8 +2874,43 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 	}
 #endif
 
-	// Point persistent_src_frame->data to RGBA pixels
-	const uchar* pixels = frame->GetPixels();
+    // Qt composites in premultiplied RGBA; encoders expect straight alpha.
+    // Keep the timeline/cache image intact and retain this copy through sws_scale.
+    QImage straight_image;
+    const auto* pixel_descriptor = av_pix_fmt_desc_get(video_codec_ctx->pix_fmt);
+    const bool gif_alpha = video_codec_ctx->codec_id == AV_CODEC_ID_GIF &&
+        video_codec_ctx->pix_fmt == AV_PIX_FMT_PAL8;
+    if (gif_alpha || (pixel_descriptor && (pixel_descriptor->flags & AV_PIX_FMT_FLAG_ALPHA)))
+        straight_image = frame->GetImage()->convertToFormat(QImage::Format_RGBA8888);
+    if (gif_alpha) {
+        // A fixed 6x7x6 palette leaves a dedicated transparent entry. GIF has
+        // binary alpha: values below half opacity become transparent.
+        const auto scaled = straight_image.scaled(info.width, info.height,
+            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        int size = 0;
+        AVFrame* encoded = allocate_avframe(AV_PIX_FMT_PAL8, info.width, info.height, &size, nullptr);
+        auto* palette = reinterpret_cast<uint32_t*>(encoded->data[1]);
+        for (int i = 0; i < 256; ++i) palette[i] = 0xff000000;
+        for (int r = 0; r < 6; ++r)
+            for (int g = 0; g < 7; ++g)
+                for (int b = 0; b < 6; ++b)
+                    palette[(r * 7 + g) * 6 + b] = 0xff000000 |
+                        ((r * 255 / 5) << 16) | ((g * 255 / 6) << 8) | (b * 255 / 5);
+        palette[255] = 0;
+        for (int y = 0; y < info.height; ++y) {
+            const auto* row = scaled.constScanLine(y);
+            auto* destination = encoded->data[0] + y * encoded->linesize[0];
+            for (int x = 0; x < info.width; ++x) {
+                const auto* pixel = row + x * 4;
+                destination[x] = pixel[3] < 128 ? 255 :
+                    ((pixel[0] * 5 + 127) / 255 * 7 + (pixel[1] * 6 + 127) / 255) * 6 +
+                    (pixel[2] * 5 + 127) / 255;
+            }
+        }
+        add_avframe(frame, encoded);
+        return;
+    }
+    const uchar* pixels = straight_image.isNull() ? frame->GetPixels() : straight_image.constBits();
 	if (!persistent_src_frame) {
 		persistent_src_frame = av_frame_alloc();
 		if (!persistent_src_frame)
@@ -3157,6 +3203,27 @@ bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *fra
 			pkt->stream_index = video_st->index;
 
 			/* write the compressed frame in the media file */
+            if (video_codec_ctx->codec_id == AV_CODEC_ID_GIF &&
+                video_codec_ctx->pix_fmt == AV_PIX_FMT_PAL8) {
+                int offset = 0;
+                if (pkt->size >= 13 && !std::memcmp(pkt->data, "GIF", 3)) {
+                    offset = 13;
+                    if (pkt->data[10] & 0x80)
+                        offset += 3 * (1 << ((pkt->data[10] & 7) + 1));
+                }
+                // Walk extension blocks before the image; never scan compressed pixels.
+                while (offset + 2 < pkt->size && pkt->data[offset] == 0x21) {
+                    const int label = pkt->data[offset + 1];
+                    offset += 2;
+                    if (label == 0xf9 && offset + 5 < pkt->size && pkt->data[offset] == 4) {
+                        pkt->data[offset + 1] = (pkt->data[offset + 1] & ~0x1c) | (2 << 2);
+                        break;
+                    }
+                    while (offset < pkt->size && pkt->data[offset])
+                        offset += 1 + pkt->data[offset];
+                    ++offset;
+                }
+            }
 			int result = av_interleaved_write_frame(oc, pkt);
 			if (result < 0) {
 				Logger::Instance()->AppendDebugMethod(

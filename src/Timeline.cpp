@@ -1590,6 +1590,12 @@ void Timeline::SetJsonValue(const Json::Value root) {
 	// Set parent data
 	ReaderBase::SetJsonValue(root);
 
+    // Export constructs a new timeline from project JSON. Restore the complete
+    // background curves here, just as incremental preview updates do.
+    if (!root["color"].isNull())
+        color.SetJsonValue(root["color"]);
+
+
 	// Set data from Json (if key is found)
 	if (!root["path"].isNull())
 		path = root["path"].asString();

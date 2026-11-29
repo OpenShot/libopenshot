@@ -1,3 +1,5 @@
+#include <QVector2D>
+#include "PreviewCheckerboard.h"
 // Copyright (c) 2026 OpenShot Studios, LLC
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "VulkanOpenGLPresenter.h"
@@ -136,6 +138,9 @@ struct SharedTarget {
 #endif
 };
 struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
+    bool checker_enabled = false;
+    float checker_size = 16.0f;
+
     QPointer<QWidget> widget;
     std::shared_ptr<Frame> frame;
     std::shared_ptr<const VulkanFrameImage> display_surface;
@@ -449,7 +454,9 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         if (!target.program->addShaderFromSourceCode(QOpenGLShader::Vertex,
             "attribute vec2 vertex; varying vec2 uv; void main(){uv=vec2((vertex.x+1.0)*0.5,(1.0-vertex.y)*0.5);gl_Position=vec4(vertex,0,1);}") ||
             !target.program->addShaderFromSourceCode(QOpenGLShader::Fragment,
-            "uniform sampler2D video; varying vec2 uv; void main(){gl_FragColor=texture2D(video,uv);}") || !target.program->link())
+            (std::string("uniform sampler2D video; varying vec2 uv;\n") +
+             PreviewCheckerboardShader() +
+             "void main(){gl_FragColor=preview_checkerboard(texture2D(video,uv));}").c_str()) || !target.program->link())
             throw std::runtime_error("OpenGL presentation shader: " + target.program->log().toStdString());
         const float vertices[] = {-1,-1, 1,-1, -1,1, 1,1};
         GLint previousVertexArray = 0;
@@ -717,6 +724,9 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             target.program->bind();
             target.program->setUniformValue("video", 0);
+            target.program->setUniformValue("checker_enabled", checker_enabled);
+            target.program->setUniformValue("checker_size", checker_size);
+            target.program->setUniformValue("checker_origin", QVector2D(x, y + height));
             extra->glBindVertexArray(target.vertex_array);
             gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             if (trace) {
@@ -791,6 +801,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
 VulkanOpenGLPresenter::VulkanOpenGLPresenter(uintptr_t widget)
     : impl(new Impl(reinterpret_cast<QWidget*>(widget))) {}
 VulkanOpenGLPresenter::~VulkanOpenGLPresenter() = default;
+void VulkanOpenGLPresenter::SetCheckerboard(bool enabled, float square_size) {
+    impl->checker_enabled = enabled;
+    impl->checker_size = square_size > 0.0f ? square_size : 16.0f;
+}
+
 bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
     try {
         if (impl->draw(x, y, width, height)) {

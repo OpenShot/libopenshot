@@ -2640,3 +2640,87 @@ TEST_CASE("Clips retain partial opacity over a transparent canvas", "[libopensho
     CHECK(alpha <= 128);
     timeline.Close();
 }
+
+TEST_CASE("Transparency codecs preserve animated RGBA through export and reimport", "[libopenshot][timeline][background][alpha-export]")
+{
+    struct ExportCase { const char* codec; const char* extension; int profile; bool audio; };
+    const ExportCase cases[] = {
+        {"png", "mov", -1, true}, {"qtrle", "mov", -1, true},
+        {"prores_ks", "mov", 4, true}, {"prores_ks", "mov", 5, true},
+        {"ffv1", "mkv", -1, true}, {"libvpx", "webm", -1, true},
+        {"libvpx-vp9", "webm", -1, true}, {"apng", "apng", -1, false},
+        {"gif", "gif", -1, false}
+    };
+    for (const auto& test : cases) {
+        DYNAMIC_SECTION(test.codec << " profile " << test.profile) {
+            if (!FFmpegWriter::IsValidCodec(test.codec)) {
+                WARN("Optional encoder is not installed: " << test.codec);
+                continue;
+            }
+            const bool webm = std::string(test.extension) == "webm";
+            if (webm && !FFmpegWriter::IsValidCodec("libvorbis")) {
+                WARN("Optional libvorbis encoder is not installed");
+                continue;
+            }
+            QTemporaryDir directory;
+            REQUIRE(directory.isValid());
+            const auto path = directory.filePath(QString("alpha.") + test.extension).toStdString();
+            Timeline timeline(32, 24, Fraction(10, 1), 48000, 2, LAYOUT_STEREO);
+            timeline.color = Color(240, 80, 40, 255);
+            timeline.color.alpha.AddPoint(2, 64, LINEAR);
+            timeline.color.alpha.AddPoint(5, 64, LINEAR);
+            timeline.color.alpha.AddPoint(9, 0, LINEAR);
+            timeline.Open();
+            FFmpegWriter writer(path);
+            writer.SetVideoOptions(true, test.codec, Fraction(10, 1), 32, 24,
+                Fraction(1, 1), false, false, 1000000);
+            if (test.audio)
+                writer.SetAudioOptions(true, webm ? "libvorbis" : "pcm_s16le", 48000, 2, LAYOUT_STEREO, 192000);
+            writer.PrepareStreams();
+            writer.SetOption(VIDEO_STREAM, "preserve_alpha", "1");
+            if (test.profile >= 0) {
+                writer.SetOption(VIDEO_STREAM, "profile", std::to_string(test.profile));
+                writer.SetOption(VIDEO_STREAM, "alpha_bits", "16");
+            }
+            if (webm)
+                writer.SetOption(VIDEO_STREAM, "auto-alt-ref", "0");
+            writer.Open();
+            for (int number = 1; number <= 9; ++number)
+                writer.WriteFrame(timeline.GetFrame(number));
+            writer.Close();
+            timeline.Close();
+            FFmpegReader reader(path);
+            reader.Open();
+            for (int number = 1; number <= 9; ++number) {
+                const auto pixel = reader.GetFrame(number)->GetImage()->pixelColor(0, 0);
+                const bool gif = std::string(test.codec) == "gif";
+                const int expected_alpha = number == 1 ? 255 : gif ? 0 :
+                    number <= 5 ? 64 : (9 - number) * 16;
+                CHECK(std::abs(pixel.alpha() - expected_alpha) <= 1);
+                if (!gif && expected_alpha >= 64) {
+                    CHECK(std::abs(pixel.red() - 240) <= 5);
+                    CHECK(std::abs(pixel.green() - 80) <= 5);
+                    CHECK(std::abs(pixel.blue() - 40) <= 5);
+                }
+            }
+            reader.Close();
+        }
+    }
+}
+
+TEST_CASE("Timeline restores background color and opacity from project JSON", "[libopenshot][timeline][background][json]")
+{
+    Timeline original(32, 24, Fraction(24, 1), 48000, 2, LAYOUT_STEREO);
+    original.color = Color(255, 255, 0, 255);
+    original.color.blue.AddPoint(3, 255, LINEAR);
+    original.color.alpha.AddPoint(3, 0, LINEAR);
+    Json::Value project(Json::objectValue);
+    project["color"] = original.color.JsonValue();
+    Timeline exported(32, 24, Fraction(24, 1), 48000, 2, LAYOUT_STEREO);
+    exported.SetJson(project.toStyledString());
+    exported.Open();
+    CHECK(exported.GetFrame(1)->GetImage()->pixelColor(0, 0) == QColor(255, 255, 0, 255));
+    CHECK(exported.GetFrame(2)->GetImage()->pixelColor(0, 0).alpha() == 128);
+    CHECK(exported.GetFrame(3)->GetImage()->pixelColor(0, 0).alpha() == 0);
+    exported.Close();
+}

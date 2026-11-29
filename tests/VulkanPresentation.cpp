@@ -1,3 +1,12 @@
+#include "Qt/PreviewCheckerboard.h"
+#include <QOffscreenSurface>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLBuffer>
+#include <QOpenGLVertexArrayObject>
+#include <QVector2D>
+#include <QVector4D>
+#include <cmath>
 // Copyright (c) 2026 OpenShot Studios, LLC
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "openshot_catch.h"
@@ -268,4 +277,65 @@ TEST_CASE("Vulkan presentation keeps image on GPU and preserves Qt overlays", "[
     widget.presenter.Clear();
     CHECK_FALSE(widget.presenter.Draw(0, 0, 128, 128));
     CHECK_FALSE(widget.presenter.FallbackReason().empty());
+}
+
+TEST_CASE("Preview checkerboard shader composites premultiplied alpha in one draw", "[preview][checkerboard]")
+{
+    int argc = 1;
+    char name[] = "checkerboard-test";
+    char* argv[] = {name, nullptr};
+    std::unique_ptr<QApplication> application;
+    if (!QApplication::instance())
+        application.reset(new QApplication(argc, argv));
+    QOpenGLContext context;
+    if (!context.create()) {
+        SKIP("No OpenGL context available");
+    }
+    QOffscreenSurface surface;
+    surface.setFormat(context.format());
+    surface.create();
+    REQUIRE(context.makeCurrent(&surface));
+    QOpenGLFunctions* gl = context.functions();
+    QOpenGLFramebufferObject target(64, 64);
+    REQUIRE(target.bind());
+    QOpenGLShaderProgram program;
+    REQUIRE(program.addShaderFromSourceCode(QOpenGLShader::Vertex,
+        "attribute vec2 vertex;void main(){gl_Position=vec4(vertex,0,1);}"));
+    const std::string fragment = std::string("uniform vec4 pixel;\n") + openshot::PreviewCheckerboardShader() +
+        "void main(){gl_FragColor=preview_checkerboard(pixel);}";
+    REQUIRE(program.addShaderFromSourceCode(QOpenGLShader::Fragment, fragment.c_str()));
+    REQUIRE(program.link());
+    REQUIRE(program.bind());
+    QOpenGLVertexArrayObject vao;
+    vao.create(); vao.bind();
+    QOpenGLBuffer buffer(QOpenGLBuffer::VertexBuffer);
+    REQUIRE(buffer.create());
+    REQUIRE(buffer.bind());
+    const float vertices[] = {-1,-1, 1,-1, -1,1, 1,1};
+    buffer.allocate(vertices, sizeof(vertices));
+    program.enableAttributeArray("vertex");
+    program.setAttributeBuffer("vertex", GL_FLOAT, 0, 2);
+    program.setUniformValue("checker_size", 16.0f);
+    program.setUniformValue("checker_origin", QVector2D(0, 64));
+    gl->glViewport(0, 0, 64, 64);
+    gl->glDisable(GL_BLEND);
+    for (bool enabled : {false, true}) {
+        for (int alpha : {0, 64, 255}) {
+            program.setUniformValue("checker_enabled", enabled);
+            program.setUniformValue("pixel", QVector4D(alpha / 255.0f, 0, 0, alpha / 255.0f));
+            gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            for (int x : {4, 20}) {
+                unsigned char pixel[4] = {};
+                gl->glReadPixels(x, 59, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+                const int background = x == 4 ? 160 : 208;
+                const int red = enabled ? std::lround(alpha + background * (1 - alpha / 255.0)) : alpha;
+                const int other = enabled ? std::lround(background * (1 - alpha / 255.0)) : 0;
+                CHECK(std::abs(int(pixel[0]) - red) <= 1);
+                CHECK(std::abs(int(pixel[1]) - other) <= 1);
+                CHECK(pixel[3] == (enabled ? 255 : alpha));
+            }
+        }
+    }
+    program.disableAttributeArray("vertex");
+    buffer.release(); vao.release(); program.release(); target.release();
 }

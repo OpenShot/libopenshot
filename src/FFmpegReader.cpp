@@ -330,6 +330,17 @@ void FFmpegReader::Open() {
 
 			// Get codec and codec context from stream
 			const AVCodec *pCodec = avcodec_find_decoder(codecId);
+            // Native VP8/VP9 decoders ignore WebM's auxiliary alpha bitstream.
+            const AVDictionaryEntry* alpha_mode = av_dict_get(pStream->metadata, "alpha_mode", nullptr, 0);
+            if (alpha_mode && std::string(alpha_mode->value) == "1" &&
+                (codecId == AV_CODEC_ID_VP8 || codecId == AV_CODEC_ID_VP9)) {
+                const auto* alpha_decoder = avcodec_find_decoder_by_name(
+                    codecId == AV_CODEC_ID_VP8 ? "libvpx" : "libvpx-vp9");
+                if (!alpha_decoder)
+                    throw InvalidCodec("WebM transparency requires a libvpx decoder.", path);
+                pCodec = alpha_decoder;
+            }
+
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 			// Full FFmpeg builds prefer libdav1d for AV1, but that decoder cannot
 			// produce Vulkan frames. Keep it as the default for software retries.
