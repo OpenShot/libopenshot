@@ -28,12 +28,24 @@ extern "C" {
 }
 namespace {
 class Preview : public QOpenGLWidget {
+    Q_OBJECT
 public:
     openshot::VulkanOpenGLPresenter presenter{reinterpret_cast<uintptr_t>(this)};
     bool nativeDraw = false;
     bool textureStatePreserved = false;
     bool unpackStatePreserved = true;
     bool noGlErrors = true;
+    int cpuDeliveries = 0;
+    QImage cpuImage;
+public slots:
+    void present(QImage image) {
+        // Match VideoWidget::present, including clearing the retained GPU frame.
+        presenter.Clear();
+        cpuImage = image;
+        ++cpuDeliveries;
+        update();
+    }
+public:
     void initializeGL() override {
         auto* current = context();
         typedef const GLubyte* (APIENTRYP GetString)(GLenum);
@@ -113,6 +125,7 @@ public:
         gl->glBindTexture(GL_TEXTURE_2D, 0);
         gl->glDeleteTextures(2, qtTextures);
         painter.endNativePainting();
+        if (!nativeDraw && !cpuImage.isNull()) painter.drawImage(rect(), cpuImage);
         painter.fillRect(QRect(0, 0, 20, 20), Qt::green);
     }
 };
@@ -131,7 +144,7 @@ struct Frames {
 }
 
 namespace {
-void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullptr) {
+void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullptr, bool cpuTransitions = false) {
     if (!openshot::VulkanRenderingEnabled()) {
         WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
         return;
@@ -189,6 +202,22 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
         auto frame = std::make_shared<openshot::Frame>();
         frame->AddDeferredImage(openshot::UploadVulkanImage(artwork));
         REQUIRE(frame->GetDeferredImage());
+        if (cpuTransitions) {
+            auto cpuFrame = std::make_shared<openshot::Frame>(i + 1, 64, 64, "#00ff00");
+            const int clearedDeliveries = preview.cpuDeliveries;
+            preview.presenter.Present(cpuFrame);
+            preview.presenter.Clear();
+            QCoreApplication::processEvents();
+            CHECK(preview.cpuDeliveries == clearedDeliveries);
+            CHECK(preview.presenter.Width() == 0);
+            preview.presenter.Present(cpuFrame);
+            // Deliver a newer GPU frame before the queued CPU callback runs.
+            preview.presenter.Present(frame);
+            const int delivered = preview.cpuDeliveries;
+            QCoreApplication::processEvents();
+            CHECK(preview.cpuDeliveries == delivered);
+            CHECK(preview.presenter.Width() == artwork.width());
+        }
         preview.presenter.Present(frame);
         preview.grabFramebuffer();
         CHECK(preview.unpackStatePreserved);
@@ -234,6 +263,26 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
         CHECK(preview.unpackStatePreserved);
         CHECK(preview.noGlErrors);
         CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::red));
+        if (cpuTransitions) {
+            auto cpuFrame = std::make_shared<openshot::Frame>(i + 1, 64, 64, "#00ff00");
+            const int delivered = preview.cpuDeliveries;
+            preview.presenter.Present(cpuFrame);
+            QCoreApplication::processEvents();
+            CHECK(preview.cpuDeliveries == delivered + 1);
+            image = preview.grabFramebuffer();
+            CHECK_FALSE(preview.nativeDraw);
+            CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::green));
+            // Exposure/focus changes while Qt draws a CPU image in its GL widget.
+            window.hide();
+            QCoreApplication::processEvents();
+            window.show();
+            window.activateWindow();
+            QCoreApplication::processEvents();
+            preview.presenter.Present(frame);
+            image = preview.grabFramebuffer();
+            REQUIRE(preview.nativeDraw);
+            CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::red));
+        }
     }
     CHECK(openshot::VulkanFrameReadbackCount() == readbacks);
 }
@@ -245,6 +294,10 @@ TEST_CASE("Vulkan preview survives floating and collapsed docks with shared cont
 
 TEST_CASE("Vulkan preview survives dock context replacement", "[vulkan][presentation][dock-lifecycle]") {
     CheckDockLifecycle(false);
+}
+
+TEST_CASE("Vulkan preview discards stale CPU callbacks and survives fallback exposure changes", "[vulkan][presentation][dock-lifecycle]") {
+    CheckDockLifecycle(true, nullptr, true);
 }
 
 TEST_CASE("Vulkan presentation validates external export capabilities", "[vulkan][presentation]") {
@@ -484,3 +537,5 @@ TEST_CASE("Vulkan presentation keeps image on GPU and preserves Qt overlays", "[
     CHECK_FALSE(widget.presenter.Draw(0, 0, 128, 128));
     CHECK_FALSE(widget.presenter.FallbackReason().empty());
 }
+
+#include "VulkanPresentation.moc"

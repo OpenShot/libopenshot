@@ -71,6 +71,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
     std::shared_ptr<Frame> frame;
     std::shared_ptr<const VulkanFrameImage> display_surface;
     bool fallback_delivered = false;
+    uint64_t frame_generation = 0;
     uint64_t native_draws = 0, fallback_frames = 0;
     std::string last_failure;
     bool unavailable(const std::string& reason) { last_failure = reason; return false; }
@@ -86,7 +87,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             if (VulkanDeviceLost() && frame->GetDeferredImage()) return;
             try {
                 const QImage image = *frame->GetImage();
-                QMetaObject::invokeMethod(widget, "present", Qt::QueuedConnection, Q_ARG(QImage, image));
+                const auto generation = frame_generation;
+                QMetaObject::invokeMethod(this, [this, generation, image]() {
+                    if (generation != frame_generation || !widget) return;
+                    QMetaObject::invokeMethod(widget, "present", Qt::DirectConnection, Q_ARG(QImage, image));
+                }, Qt::QueuedConnection);
             } catch (const std::exception& error) {
                 last_failure = std::string("GPU preview fallback could not read the frame: ") + error.what();
                 Logger::Instance()->Log(last_failure, Logger::LevelWarning);
@@ -94,6 +99,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         }
     }
     void PresentFrame(const std::shared_ptr<Frame>& value) override {
+        ++frame_generation;
         frame = value; display_surface.reset(); fallback_delivered = false;
         if (frame && !frame->GetDeferredImage()) {
             last_failure = "Frame is CPU-backed (decode, rendering, or an effect required CPU pixels)";
@@ -205,7 +211,7 @@ bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
 }
 int VulkanOpenGLPresenter::Width() const { return impl->frame ? impl->frame->GetWidth() : 0; }
 int VulkanOpenGLPresenter::Height() const { return impl->frame ? impl->frame->GetHeight() : 0; }
-void VulkanOpenGLPresenter::Clear() { impl->frame.reset(); impl->display_surface.reset(); }
+void VulkanOpenGLPresenter::Clear() { ++impl->frame_generation; impl->frame.reset(); impl->display_surface.reset(); }
 uint64_t VulkanOpenGLPresenter::NativeDraws() const { return impl->native_draws; }
 uint64_t VulkanOpenGLPresenter::FallbackFrames() const { return impl->fallback_frames; }
 std::string VulkanOpenGLPresenter::FallbackReason() const { return impl->last_failure; }
