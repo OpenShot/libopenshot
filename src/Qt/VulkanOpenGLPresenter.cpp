@@ -2,6 +2,13 @@
 #include "PreviewCheckerboard.h"
 // Copyright (c) 2026 OpenShot Studios, LLC
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+// Platform declarations must be enabled before any header includes vulkan.h.
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include "VulkanOpenGLPresenter.h"
 #include "VulkanPresentationSupport.h"
 #include "VideoRenderer.h"
@@ -23,11 +30,7 @@
 #include <QThread>
 #include "ExternalOpenGL.h"
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
-#define VK_USE_PLATFORM_WIN32_KHR
 #else
 #include <unistd.h>
 #endif
