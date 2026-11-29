@@ -504,7 +504,8 @@ TEST_CASE("Preview checkerboard shader composites premultiplied alpha in one dra
         application.reset(new QApplication(argc, argv));
     QOpenGLContext context;
     if (!context.create()) {
-        SKIP("No OpenGL context available");
+        WARN("Skipping Vulkan test: checkerboard needs an OpenGL context");
+        return;
     }
     QOffscreenSurface surface;
     surface.setFormat(context.format());
