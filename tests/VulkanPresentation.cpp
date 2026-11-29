@@ -300,6 +300,90 @@ TEST_CASE("Vulkan preview discards stale CPU callbacks and survives fallback exp
     CheckDockLifecycle(true, nullptr, true);
 }
 
+TEST_CASE("Vulkan preview CPU fallback owns readback pixels at laptop preview sizes", "[vulkan][presentation][fallback]") {
+    if (!openshot::VulkanRenderingEnabled()) {
+        WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
+        return;
+    }
+    const auto platform = qgetenv("QT_QPA_PLATFORM");
+    if (platform == "offscreen" || platform == "minimal") {
+        WARN("Skipping Vulkan test: presentation needs a native OpenGL display");
+        return;
+    }
+#ifdef __linux__
+    if (!qEnvironmentVariableIsSet("DISPLAY") && !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")) {
+        WARN("Skipping Vulkan test: presentation needs a display with OpenGL");
+        return;
+    }
+#endif
+    Frames data;
+    if (openshot::CreateSharedVulkanDevice(&data.device) < 0) {
+        WARN("Skipping Vulkan test: no Vulkan device is available");
+        return;
+    }
+    struct CpuDisplay {
+        bool wasSet = qEnvironmentVariableIsSet("OPENSHOT_PRESENTATION_BACKEND");
+        QByteArray previous = qgetenv("OPENSHOT_PRESENTATION_BACKEND");
+        CpuDisplay() { qputenv("OPENSHOT_PRESENTATION_BACKEND", "cpu"); }
+        ~CpuDisplay() {
+            if (wasSet) qputenv("OPENSHOT_PRESENTATION_BACKEND", previous);
+            else qunsetenv("OPENSHOT_PRESENTATION_BACKEND");
+        }
+    } cpuDisplay;
+    int argc = 1;
+    char name[] = "vulkan-cpu-fallback";
+    char* argv[] = {name, nullptr};
+    QApplication app(argc, argv);
+    QMainWindow window;
+    Preview preview;
+    window.setCentralWidget(&preview);
+    window.resize(400, 300);
+    window.show();
+    QCoreApplication::processEvents();
+    REQUIRE(preview.context());
+    const auto readbacks = openshot::VulkanFrameReadbackCount();
+    int deliveries = preview.cpuDeliveries;
+    for (const auto& size : {QSize(228, 128), QSize(372, 208), QSize(229, 129), QSize(836, 468)}) {
+        for (bool premultiplied : {false, true}) {
+            INFO("readback=" << size.width() << "x" << size.height() << "; premultiplied=" << premultiplied);
+            QImage artwork(size, QImage::Format_RGBA8888_Premultiplied);
+            artwork.fill(Qt::red);
+            artwork.setPixelColor(size.width() - 1, size.height() - 1, Qt::cyan);
+            auto source = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(openshot::UploadVulkanImage(artwork));
+            REQUIRE(source);
+            auto frame = std::make_shared<openshot::Frame>();
+            frame->AddDeferredImage(std::make_shared<openshot::VulkanFrameImage>(source->GetFrame(), premultiplied));
+            source.reset();
+            openshot::ReleaseVulkanUploads();
+            artwork = QImage();
+            preview.presenter.Present(frame);
+            preview.grabFramebuffer();
+            CHECK_FALSE(preview.nativeDraw);
+            CHECK(preview.presenter.FallbackReason().find("OPENSHOT_PRESENTATION_BACKEND=cpu") != std::string::npos);
+            // GetImage must own the converted pixels after the Vulkan surface
+            // and the original Frame are released before queued UI delivery.
+            CHECK_FALSE(frame->GetDeferredImage());
+            frame.reset();
+            QCoreApplication::processEvents();
+            REQUIRE(preview.cpuDeliveries == ++deliveries);
+            REQUIRE(preview.cpuImage.size() == size);
+            CHECK(preview.cpuImage.pixelColor(size.width() / 2, size.height() / 2) == QColor(Qt::red));
+            CHECK(preview.cpuImage.pixelColor(size.width() - 1, size.height() - 1) == QColor(Qt::cyan));
+            window.hide();
+            QCoreApplication::processEvents();
+            window.show();
+            window.activateWindow();
+            QCoreApplication::processEvents();
+            const auto painted = preview.grabFramebuffer();
+            REQUIRE_FALSE(painted.isNull());
+            CHECK(painted.pixelColor(painted.width() / 2, painted.height() / 2) == QColor(Qt::red));
+            CHECK(preview.noGlErrors);
+        }
+    }
+    CHECK(preview.presenter.NativeDraws() == 0);
+    CHECK(openshot::VulkanFrameReadbackCount() == readbacks + 8);
+}
+
 TEST_CASE("Vulkan presentation validates external export capabilities", "[vulkan][presentation]") {
     VkExternalBufferProperties buffer{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
     buffer.externalMemoryProperties.externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;

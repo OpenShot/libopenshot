@@ -313,20 +313,29 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             // A lost device cannot provide CPU pixels. Let the GUI clear its
             // caches and request a fresh CPU-rendered frame instead.
             if (VulkanDeviceLost() && frame->GetDeferredImage()) return;
+            const auto generation = frame_generation;
+            const bool trace = GpuDebug() && (fallback_frames <= 20 || fallback_frames % 100 == 0);
+            const std::string prefix = trace ? "GPU CPU fallback " + std::to_string(generation) + ": " : "";
+            const auto checkpoint = [&](const char* stage) {
+                if (trace) Logger::Instance()->Log(prefix + stage, Logger::LevelInfo);
+            };
             try {
+                checkpoint("GetImage begin");
                 const QImage image = *frame->GetImage();
-                const auto generation = frame_generation;
+                checkpoint("GetImage complete; queue delivery");
                 // A newer native frame may arrive before this queued CPU image.
                 // VideoWidget::present clears the presenter, so stale callbacks
                 // must not erase that newer frame (or survive an explicit Clear).
-                QMetaObject::invokeMethod(this, [this, generation, image]() {
+                const bool queued = QMetaObject::invokeMethod(this, [this, generation, image, trace, prefix]() {
                     if (generation != frame_generation || !widget) {
-                        if (GpuDebug()) qWarning() << "GPU presentation discarded stale CPU image:"
-                                                  << generation << "current=" << frame_generation;
+                        if (trace) Logger::Instance()->Log(prefix + "discard stale delivery", Logger::LevelInfo);
                         return;
                     }
-                    QMetaObject::invokeMethod(widget, "present", Qt::DirectConnection, Q_ARG(QImage, image));
+                    if (trace) Logger::Instance()->Log(prefix + "widget delivery begin", Logger::LevelInfo);
+                    const bool delivered = QMetaObject::invokeMethod(widget, "present", Qt::DirectConnection, Q_ARG(QImage, image));
+                    if (trace) Logger::Instance()->Log(prefix + (delivered ? "widget delivery complete" : "widget delivery failed"), Logger::LevelInfo);
                 }, Qt::QueuedConnection);
+                if (trace) checkpoint(queued ? "delivery queued" : "queue delivery failed");
             } catch (const std::exception& error) {
                 last_failure = std::string("GPU preview fallback could not read the frame: ") + error.what();
                 Logger::Instance()->Log(last_failure, Logger::LevelWarning);
