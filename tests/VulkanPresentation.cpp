@@ -496,6 +496,14 @@ TEST_CASE("Vulkan presentation keeps image on GPU and preserves Qt overlays", "[
 
 TEST_CASE("Preview checkerboard shader composites premultiplied alpha in one draw", "[preview][checkerboard]")
 {
+#ifdef __linux__
+    // QApplication aborts before context.create() on display-less xcb runners.
+    // Check before constructing Qt, as the other presentation tests do.
+    if (!qEnvironmentVariableIsSet("DISPLAY") && !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")) {
+        WARN("Skipping Vulkan test: checkerboard needs a display with OpenGL");
+        return;
+    }
+#endif
     int argc = 1;
     char name[] = "checkerboard-test";
     char* argv[] = {name, nullptr};
