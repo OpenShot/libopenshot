@@ -108,6 +108,9 @@ set(OPENSHOT_TESTS
 
 if(ENABLE_GPU_FRAME)
   list(APPEND OPENSHOT_TESTS VulkanCompositor VulkanPresentation VulkanDeviceLost)
+  if(NOT APPLE)
+    list(APPEND OPENSHOT_TESTS VulkanDecodeTrace)
+  endif()
 endif()
 
 # The SIGPIPE crash-handler test is POSIX-only. Do not create an empty

@@ -37,6 +37,9 @@ extern "C" {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
+#ifndef __APPLE__
+#include "VulkanDecodeTrace.h"
+#endif
 #endif
 #include "Exceptions.h"
 #include "MemoryTrim.h"
@@ -864,9 +867,21 @@ void FFmpegReader::Close() {
 		// Close the video codec
 		if (info.has_video) {
 			if(avcodec_is_open(pCodecCtx)) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("close flush begin", this, pCodecCtx, nullptr);
+#endif
 				avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("close flush complete", this, pCodecCtx, nullptr);
+#endif
 			}
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("close codec begin", this, pCodecCtx, nullptr);
+#endif
 			AV_FREE_CONTEXT(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("close codec complete", this, nullptr, nullptr);
+#endif
 #if USE_HW_ACCEL
 			if (hw_de_on) {
 				if (hw_device_ctx) {
@@ -1365,6 +1380,9 @@ std::shared_ptr<Frame> FFmpegReader::GetFrame(int64_t requested_frame) {
 
 		// Prevent async calls to the remainder of this code
 		const std::lock_guard<std::recursive_mutex> lock(getFrameMutex);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+        TraceVulkanDecoderCall("get frame", this, pCodecCtx, nullptr, 0, requested_frame);
+#endif
 
 #if USE_HW_ACCEL && defined(OPENSHOT_ENABLE_GPU_FRAME)
 		// A lost GPU device cannot decode; reopen this reader on the CPU.
@@ -1688,7 +1706,13 @@ bool FFmpegReader::GetAVFrame() {
 	int send_packet_err = 0;
 	int64_t send_packet_pts = 0;
 	if ((packet && packet->stream_index == videoStream) || !packet) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+        TraceVulkanDecoderCall("send packet begin", this, pCodecCtx, packet);
+#endif
 		send_packet_err = avcodec_send_packet(pCodecCtx, packet);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+        TraceVulkanDecoderCall("send packet complete", this, pCodecCtx, packet, send_packet_err);
+#endif
 
 		if (packet && send_packet_err >= 0) {
 			send_packet_pts = GetPacketPTS();
@@ -1742,7 +1766,13 @@ bool FFmpegReader::GetAVFrame() {
 		}
 		pFrame = AV_ALLOCATE_FRAME();
 		while (receive_frame_err >= 0) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("receive frame begin", this, pCodecCtx, nullptr);
+#endif
 			receive_frame_err = avcodec_receive_frame(pCodecCtx, next_frame2);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("receive frame complete", this, pCodecCtx, nullptr, receive_frame_err);
+#endif
 
 			if (receive_frame_err != 0) {
 				Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (receive frame: frame not ready yet from decoder [\" + av_err2string(receive_frame_err) + \"])", "receive_frame_err", receive_frame_err, "send_packet_pts", send_packet_pts);
@@ -1751,13 +1781,25 @@ bool FFmpegReader::GetAVFrame() {
 				if (receive_frame_err == AVERROR_EOF) {
 					Logger::Instance()->AppendDebugMethod(
 							"FFmpegReader::GetAVFrame (receive frame: AVERROR_EOF: EOF detected from decoder, flushing buffers)", "send_packet_pts", send_packet_pts);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("EOF flush begin", this, pCodecCtx, nullptr);
+#endif
 					avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("EOF flush complete", this, pCodecCtx, nullptr);
+#endif
 					packet_status.video_eof = true;
 				}
 				if (receive_frame_err == AVERROR(EINVAL)) {
 					Logger::Instance()->AppendDebugMethod(
 							"FFmpegReader::GetAVFrame (receive frame: AVERROR(EINVAL): invalid frame received, flushing buffers)", "send_packet_pts", send_packet_pts);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("invalid frame flush begin", this, pCodecCtx, nullptr);
+#endif
 					avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("invalid frame flush complete", this, pCodecCtx, nullptr);
+#endif
 				}
 				if (receive_frame_err == AVERROR(EAGAIN)) {
 					Logger::Instance()->AppendDebugMethod(
@@ -2722,8 +2764,15 @@ void FFmpegReader::Seek(int64_t requested_frame) {
 				avcodec_flush_buffers(aCodecCtx);
 
 			// Flush video buffer
-			if (info.has_video)
+			if (info.has_video) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("seek flush begin", this, pCodecCtx, nullptr, 0, requested_frame);
+#endif
 				avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("seek flush complete", this, pCodecCtx, nullptr, 0, requested_frame);
+#endif
+            }
 
 			// Reset previous audio location to zero
 			previous_packet_location.frame = -1;
