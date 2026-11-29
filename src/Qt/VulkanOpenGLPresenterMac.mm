@@ -113,6 +113,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         }
     }
     bool draw(int x, int y, int width, int height) {
+        if (qEnvironmentVariable("OPENSHOT_PRESENTATION_BACKEND") == "cpu")
+            return unavailable("OPENSHOT_PRESENTATION_BACKEND=cpu (Vulkan processing remains enabled)");
         auto* context = QOpenGLContext::currentContext();
         auto cgl = CGLGetCurrentContext();
         if (!context || !cgl) return unavailable("No current Qt/CGL OpenGL context");
