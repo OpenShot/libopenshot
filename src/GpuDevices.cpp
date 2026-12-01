@@ -254,7 +254,7 @@ int CreateSharedVulkanDevice(AVBufferRef** output) {
         vkGetPhysicalDeviceProperties(PhysicalDevice(shared.device), &props);
         Logger::Instance()->Log(std::string("Vulkan device: ") + props.deviceName, Logger::LevelInfo);
 #ifndef __APPLE__
-        InstallVulkanDecodeTrace(static_cast<AVVulkanDeviceContext*>(
+        InstallVulkanDecodeHooks(static_cast<AVVulkanDeviceContext*>(
             reinterpret_cast<AVHWDeviceContext*>(shared.device->data)->hwctx));
 #endif
     }
