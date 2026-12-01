@@ -4,7 +4,6 @@
 #include "VulkanDecodeTrace.h"
 #include <QByteArray>
 #include <QtGlobal>
-#include <algorithm>
 #include <cstring>
 #include <vector>
 extern "C" {
@@ -16,6 +15,10 @@ template<class T> T Handle(uintptr_t value) { return (T)value; }
 VkDevice device = Handle<VkDevice>(0x100);
 VkCommandBuffer command = Handle<VkCommandBuffer>(0x200);
 const VkVideoDecodeInfoKHR* receivedDecode = nullptr;
+// What a driver that keeps pointers into the decode structures would hold on to.
+const VkImageView* keptOutput = nullptr;
+const VkImageView* keptReference = nullptr;
+const VkBuffer* keptBitstream = nullptr;
 const VkVideoBeginCodingInfoKHR* receivedBegin = nullptr;
 const VkSubmitInfo2* receivedSubmit = nullptr;
 int decodeCalls = 0, beginCalls = 0, endCalls = 0, destroyCalls = 0;
@@ -24,6 +27,12 @@ VKAPI_ATTR void VKAPI_CALL Sentinel() {}
 VKAPI_ATTR void VKAPI_CALL Decode(VkCommandBuffer buffer, const VkVideoDecodeInfoKHR* info) {
     CHECK(buffer == command);
     receivedDecode = info;
+    if (!decodeCalls) {
+        keptOutput = &info->dstPictureResource.imageViewBinding;
+        keptBitstream = &info->srcBuffer;
+        if (info->referenceSlotCount)
+            keptReference = &info->pReferenceSlots[0].pPictureResource->imageViewBinding;
+    }
     ++decodeCalls;
 }
 VKAPI_ATTR void VKAPI_CALL Begin(VkCommandBuffer buffer, const VkVideoBeginCodingInfoKHR* info) {
@@ -51,29 +60,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Submit(VkQueue, uint32_t count, const VkSubmitInf
     receivedSubmit = info;
     return VK_ERROR_DEVICE_LOST;
 }
-// A stand-in driver that hands out a new view handle for every real creation.
-uintptr_t nextView = 0x1000;
-int viewCreates = 0, conversionDestroys = 0;
-std::vector<VkImageView> viewDestroys;
-VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice value, const VkImageViewCreateInfo*,
-    const VkAllocationCallbacks*, VkImageView* view) {
-    CHECK(value == device);
-    *view = Handle<VkImageView>(nextView++);
-    ++viewCreates;
-    return VK_SUCCESS;
-}
-VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice value, VkImageView view, const VkAllocationCallbacks*) {
-    CHECK(value == device);
-    viewDestroys.push_back(view);
-}
-VKAPI_ATTR void VKAPI_CALL DestroyConversion(VkDevice value, VkSamplerYcbcrConversion, const VkAllocationCallbacks*) {
-    CHECK(value == device);
-    ++conversionDestroys;
-}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice, const char* name) {
-    if (!std::strcmp(name, "vkCreateImageView")) return reinterpret_cast<PFN_vkVoidFunction>(CreateView);
-    if (!std::strcmp(name, "vkDestroyImageView")) return reinterpret_cast<PFN_vkVoidFunction>(DestroyView);
-    if (!std::strcmp(name, "vkDestroySamplerYcbcrConversion")) return reinterpret_cast<PFN_vkVoidFunction>(DestroyConversion);
     if (!std::strcmp(name, "vkCmdDecodeVideoKHR")) return reinterpret_cast<PFN_vkVoidFunction>(Decode);
     if (!std::strcmp(name, "vkCmdBeginVideoCodingKHR")) return reinterpret_cast<PFN_vkVoidFunction>(Begin);
     if (!std::strcmp(name, "vkCmdEndVideoCodingKHR")) return reinterpret_cast<PFN_vkVoidFunction>(End);
@@ -89,7 +76,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceProc(VkInstance, const char* na
 }
 }
 
-TEST_CASE("Vulkan decode hooks preserve driver calls and share one image view per image", "[vulkan][diagnostics]") {
+TEST_CASE("Vulkan decode hooks give the driver permanent structures and preserve its calls", "[vulkan][diagnostics]") {
     // No driver is needed: exercise the same function-pointer ABI FFmpeg uses.
     const bool wasSet = qEnvironmentVariableIsSet("OPENSHOT_GPU_TRACE_DECODE");
     const auto previous = qgetenv("OPENSHOT_GPU_TRACE_DECODE");
@@ -159,8 +146,53 @@ TEST_CASE("Vulkan decode hooks preserve driver calls and share one image view pe
     VkVideoEndCodingInfoKHR end{VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR};
     reinterpret_cast<PFN_vkCmdEndVideoCodingKHR>(resolve(device, "vkCmdEndVideoCodingKHR"))(command, &end);
     CHECK(receivedBegin == &begin);
-    CHECK(receivedDecode == &decode);
+    // The driver sees the caller's values through a permanent copy.
+    REQUIRE(receivedDecode);
+    const auto* permanent = receivedDecode;
+    CHECK(permanent != &decode);
+    CHECK(permanent->pNext == &h264);
+    CHECK(permanent->srcBufferRange == 4096);
+    CHECK(permanent->dstPictureResource.imageViewBinding == picture.imageViewBinding);
+    REQUIRE(permanent->referenceSlotCount == 1);
+    CHECK(permanent->pReferenceSlots != &slot);
+    CHECK(permanent->pReferenceSlots[0].slotIndex == 1);
+    CHECK(permanent->pReferenceSlots[0].pNext == &dpb);
+    CHECK(permanent->pReferenceSlots[0].pPictureResource != &picture);
+    CHECK(permanent->pReferenceSlots[0].pPictureResource->imageViewBinding == picture.imageViewBinding);
+    CHECK(permanent->pSetupReferenceSlot != &slot);
+    CHECK(permanent->pSetupReferenceSlot->pPictureResource->imageViewBinding == picture.imageViewBinding);
     CHECK(decodeCalls == 25);
+
+    // A later keyframe: new structures, new handles, no references. Every
+    // address the driver kept from the first decode now holds a current handle.
+    VkVideoPictureResourceInfoKHR keyPicture{VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR};
+    keyPicture.imageViewBinding = Handle<VkImageView>(0x501);
+    VkVideoReferenceSlotInfoKHR keySlot{VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR};
+    keySlot.pPictureResource = &keyPicture;
+    VkVideoDecodeInfoKHR keyframe{VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR};
+    keyframe.srcBuffer = Handle<VkBuffer>(0x900);
+    keyframe.dstPictureResource = keyPicture;
+    keyframe.pSetupReferenceSlot = &keySlot;
+    tracedDecode(command, &keyframe);
+    CHECK(receivedDecode == permanent);
+    CHECK(permanent->referenceSlotCount == 0);
+    CHECK(permanent->pReferenceSlots == nullptr);
+    REQUIRE(keptOutput);
+    REQUIRE(keptReference);
+    REQUIRE(keptBitstream);
+    CHECK(*keptOutput == keyPicture.imageViewBinding);
+    CHECK(*keptReference == keyPicture.imageViewBinding);
+    CHECK(*keptBitstream == keyframe.srcBuffer);
+
+    // More references than the copy holds: the caller's structures are used.
+    std::vector<VkVideoReferenceSlotInfoKHR> many(65, slot);
+    decode.referenceSlotCount = 65;
+    decode.pReferenceSlots = many.data();
+    tracedDecode(command, &decode);
+    CHECK(receivedDecode == &decode);
+    decode.referenceSlotCount = 1;
+    decode.pReferenceSlots = &slot;
+    CHECK(decodeCalls == 27);
     CHECK(beginCalls == 1);
     CHECK(endCalls == 1);
     CHECK(decode.pReferenceSlots == &slot);
@@ -191,86 +223,4 @@ TEST_CASE("Vulkan decode hooks preserve driver calls and share one image view pe
     CHECK(reinterpret_cast<PFN_vkQueueSubmit2>(resolve(device, "vkQueueSubmit2"))(Handle<VkQueue>(0x600), 1, &submit, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST);
     CHECK(reinterpret_cast<PFN_vkQueueSubmit2KHR>(resolve(device, "vkQueueSubmit2KHR"))(Handle<VkQueue>(0x600), 1, &submit, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST);
     CHECK(receivedSubmit == &submit);
-
-    // Decoder image views: one per pooled image, kept until the decoder closes.
-    const auto createView = reinterpret_cast<PFN_vkCreateImageView>(resolve(device, "vkCreateImageView"));
-    const auto destroyView = reinterpret_cast<PFN_vkDestroyImageView>(resolve(device, "vkDestroyImageView"));
-    const auto destroyConversion = reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(
-        resolve(device, "vkDestroySamplerYcbcrConversion"));
-    REQUIRE(createView != CreateView);
-    REQUIRE(destroyView != DestroyView);
-    REQUIRE(destroyConversion != DestroyConversion);
-    const auto destroyed = [](VkImageView view) {
-        return std::count(viewDestroys.begin(), viewDestroys.end(), view);
-    };
-    const auto conversionA = Handle<VkSamplerYcbcrConversion>(0x700);
-    const auto conversionB = Handle<VkSamplerYcbcrConversion>(0x701);
-    VkSamplerYcbcrConversionInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO};
-    sampler.conversion = conversionA;
-    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    viewInfo.pNext = &sampler;
-    viewInfo.image = Handle<VkImage>(0x800);
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    // The first picture's view survives FFmpeg destroying it, and the next
-    // picture decoded into the same image gets the same view back.
-    VkImageView first = VK_NULL_HANDLE, again = VK_NULL_HANDLE, other = VK_NULL_HANDLE;
-    REQUIRE(createView(device, &viewInfo, nullptr, &first) == VK_SUCCESS);
-    destroyView(device, first, nullptr);
-    CHECK(viewDestroys.empty());
-    for (int i = 0; i < 100; ++i) {
-        REQUIRE(createView(device, &viewInfo, nullptr, &again) == VK_SUCCESS);
-        CHECK(again == first);
-        destroyView(device, again, nullptr);
-    }
-    CHECK(viewCreates == 1);
-    CHECK(viewDestroys.empty());
-
-    // A different image, or a different decoder's conversion, never shares.
-    viewInfo.image = Handle<VkImage>(0x801);
-    REQUIRE(createView(device, &viewInfo, nullptr, &other) == VK_SUCCESS);
-    CHECK(other != first);
-    VkImageView otherDecoder = VK_NULL_HANDLE;
-    sampler.conversion = conversionB;
-    REQUIRE(createView(device, &viewInfo, nullptr, &otherDecoder) == VK_SUCCESS);
-    CHECK(otherDecoder != other);
-    CHECK(viewCreates == 3);
-
-    // Views FFmpeg did not create through its video code are left alone.
-    VkImageView plain = VK_NULL_HANDLE;
-    VkImageViewCreateInfo plainInfo = viewInfo;
-    plainInfo.pNext = nullptr;
-    REQUIRE(createView(device, &plainInfo, nullptr, &plain) == VK_SUCCESS);
-    destroyView(device, plain, nullptr);
-    CHECK(destroyed(plain) == 1);
-
-    // Closing decoder A releases its idle view at once. The view of a picture
-    // FFmpeg still holds (other) is released when FFmpeg lets go of it.
-    destroyConversion(device, conversionA, nullptr);
-    CHECK(conversionDestroys == 1);
-    CHECK(destroyed(first) == 1);
-    CHECK(destroyed(other) == 0);
-    CHECK(destroyed(otherDecoder) == 0);
-    destroyView(device, other, nullptr);
-    CHECK(destroyed(other) == 1);
-
-    // A new decoder reusing the same image and conversion handles starts fresh.
-    sampler.conversion = conversionA;
-    viewInfo.image = Handle<VkImage>(0x800);
-    VkImageView reopened = VK_NULL_HANDLE;
-    REQUIRE(createView(device, &viewInfo, nullptr, &reopened) == VK_SUCCESS);
-    CHECK(reopened != first);
-    destroyView(device, reopened, nullptr);
-    destroyConversion(device, conversionA, nullptr);
-    CHECK(destroyed(reopened) == 1);
-
-    // Decoder B: nothing is destroyed twice and nothing is left behind.
-    destroyView(device, otherDecoder, nullptr);
-    CHECK(destroyed(otherDecoder) == 0);
-    destroyConversion(device, conversionB, nullptr);
-    CHECK(destroyed(otherDecoder) == 1);
-    CHECK(conversionDestroys == 3);
-    CHECK(viewDestroys.size() == 5);
 }

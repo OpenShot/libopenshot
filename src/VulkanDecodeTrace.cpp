@@ -4,11 +4,10 @@
 #include "GpuDebug.h"
 #include "Logger.h"
 #include <QThread>
+#include <array>
 #include <atomic>
 #include <cstring>
-#include <map>
 #include <mutex>
-#include <tuple>
 #include <sstream>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -33,8 +32,7 @@ struct Functions {
     X(vkCreateVideoSessionParametersKHR) X(vkUpdateVideoSessionParametersKHR) \
     X(vkDestroyVideoSessionParametersKHR) X(vkCmdBeginVideoCodingKHR) \
     X(vkCmdControlVideoCodingKHR) X(vkCmdDecodeVideoKHR) X(vkCmdEndVideoCodingKHR) \
-    X(vkCreateImageView) X(vkDestroyImageView) X(vkQueueSubmit2) \
-    X(vkDestroySamplerYcbcrConversion)
+    X(vkCreateImageView) X(vkDestroyImageView) X(vkQueueSubmit2)
 #define DECLARE(name) PFN_##name name = nullptr;
     TRACE_FUNCTIONS(DECLARE)
 #undef DECLARE
@@ -198,6 +196,62 @@ VKAPI_ATTR void VKAPI_CALL ControlCoding(VkCommandBuffer command, const VkVideoC
     functions.vkCmdControlVideoCodingKHR(command, info);
     End(id, "vkCmdControlVideoCodingKHR");
 }
+// Intel's Windows driver does not copy the handles out of VkVideoDecodeInfoKHR.
+// It keeps the addresses of the bitstream buffer and image view fields inside
+// the caller's structures and reads them again on later decodes: a keyframe
+// reuses the output picture record saved by the session's first decode. FFmpeg
+// allocates those structures per picture and frees them, so the driver ends up
+// reading recycled memory and crashes inside vkCmdDecodeVideoKHR when it finds
+// null there. Vulkan only requires the structures to outlive the call.
+//
+// Hand every driver the same permanent copy instead. Whatever address a driver
+// keeps then always holds the handles of the decode it is recording. Unused
+// picture entries repeat the output picture, so none is ever stale. The copy is
+// shared by all decoders, so recording is serialized; it is never freed.
+struct StableDecode {
+    static constexpr uint32_t capacity = 64;  // Well above any codec's DPB size
+    std::mutex mutex;
+    VkVideoDecodeInfoKHR info;
+    VkVideoReferenceSlotInfoKHR setup;
+    VkVideoPictureResourceInfoKHR setupPicture;
+    std::array<VkVideoReferenceSlotInfoKHR, capacity> references;
+    std::array<VkVideoPictureResourceInfoKHR, capacity> pictures;
+};
+StableDecode& stableDecode = *new StableDecode;
+
+// Returns false when the request cannot be represented; the caller's own
+// structures are then used unchanged.
+bool CopyDecode(const VkVideoDecodeInfoKHR& source, StableDecode& stable) {
+    if (source.referenceSlotCount > StableDecode::capacity ||
+        (source.referenceSlotCount && !source.pReferenceSlots))
+        return false;
+    stable.info = source;
+    stable.setupPicture = source.dstPictureResource;
+    if (source.pSetupReferenceSlot) {
+        stable.setup = *source.pSetupReferenceSlot;
+        if (stable.setup.pPictureResource) {
+            stable.setupPicture = *stable.setup.pPictureResource;
+            stable.setup.pPictureResource = &stable.setupPicture;
+        }
+        stable.info.pSetupReferenceSlot = &stable.setup;
+    }
+    for (uint32_t i = 0; i < StableDecode::capacity; ++i) {
+        stable.pictures[i] = source.dstPictureResource;
+        if (i >= source.referenceSlotCount) continue;
+        stable.references[i] = source.pReferenceSlots[i];
+        if (stable.references[i].pPictureResource) {
+            stable.pictures[i] = *stable.references[i].pPictureResource;
+            stable.references[i].pPictureResource = &stable.pictures[i];
+        }
+    }
+    stable.info.pReferenceSlots = source.referenceSlotCount ? stable.references.data() : nullptr;
+    return true;
+}
+void DriverDecode(VkCommandBuffer command, const VkVideoDecodeInfoKHR* info) {
+    if (!info) { functions.vkCmdDecodeVideoKHR(command, info); return; }
+    const std::lock_guard<std::mutex> lock(stableDecode.mutex);
+    functions.vkCmdDecodeVideoKHR(command, CopyDecode(*info, stableDecode) ? &stableDecode.info : info);
+}
 VKAPI_ATTR void VKAPI_CALL Decode(VkCommandBuffer command, const VkVideoDecodeInfoKHR* info) {
     const auto id = Begin("vkCmdDecodeVideoKHR", [&](auto& out) {
         out << " command=" << command;
@@ -227,7 +281,7 @@ VKAPI_ATTR void VKAPI_CALL Decode(VkCommandBuffer command, const VkVideoDecodeIn
                 out << " slice-offsets=" << h264->pSliceOffsets[0] << ',' << h264->pSliceOffsets[h264->sliceCount - 1];
         }
     });
-    functions.vkCmdDecodeVideoKHR(command, info);
+    DriverDecode(command, info);
     End(id, "vkCmdDecodeVideoKHR");
 }
 VKAPI_ATTR void VKAPI_CALL EndCoding(VkCommandBuffer command, const VkVideoEndCodingInfoKHR* info) {
@@ -235,7 +289,7 @@ VKAPI_ATTR void VKAPI_CALL EndCoding(VkCommandBuffer command, const VkVideoEndCo
     functions.vkCmdEndVideoCodingKHR(command, info);
     End(id, "vkCmdEndVideoCodingKHR");
 }
-VkResult DriverCreateView(VkDevice device, const VkImageViewCreateInfo* info,
+VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice device, const VkImageViewCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkImageView* view) {
     const auto id = Begin("vkCreateImageView", [&](auto& out) {
         if (info) out << " image=" << info->image << " format=" << info->format << " type=" << info->viewType
@@ -247,102 +301,10 @@ VkResult DriverCreateView(VkDevice device, const VkImageViewCreateInfo* info,
     });
     return result;
 }
-void DriverDestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
+VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
     const auto id = Begin("vkDestroyImageView", [&](auto& out) { out << " view=" << view; });
     functions.vkDestroyImageView(device, view, allocator);
     End(id, "vkDestroyImageView");
-}
-
-// FFmpeg creates an image view for every decoded picture and destroys it when
-// the picture leaves the DPB. Intel's Windows decoder keeps using the view of
-// an earlier picture as a stand-in reference for keyframes, and crashes inside
-// vkCmdDecodeVideoKHR once that view is gone. Give each pooled image one view
-// instead, kept until FFmpeg destroys the decoder's YCbCr conversion, which it
-// does after the video session and before the pooled images are released.
-// Views are immutable, so sharing one is valid on every driver; the number
-// kept is bounded by the decoder's frame pool, and they hold no pixel memory.
-using ViewKey = std::tuple<VkImage, VkSamplerYcbcrConversion, VkImageViewCreateFlags, int, int,
-    int, int, int, int, VkImageAspectFlags, uint32_t, uint32_t, uint32_t, uint32_t>;
-struct SharedView {
-    ViewKey key;
-    uint32_t users = 0;      // Views FFmpeg has created and not yet destroyed
-    bool retired = false;    // Conversion destroyed; destroy when the last user does
-};
-std::mutex viewMutex;
-std::map<ViewKey, VkImageView> viewByKey;
-std::map<VkImageView, SharedView> sharedViews;
-
-// Only the exact view FFmpeg's video code creates is shared: default allocator
-// and a YCbCr conversion as the single extension. Anything else is untouched.
-bool ShareableView(const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, ViewKey* key) {
-    if (!info || allocator || !functions.vkDestroyImageView || !functions.vkDestroySamplerYcbcrConversion)
-        return false;
-    auto* conversion = static_cast<const VkSamplerYcbcrConversionInfo*>(info->pNext);
-    if (!conversion || conversion->sType != VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO ||
-        conversion->pNext || conversion->conversion == VK_NULL_HANDLE)
-        return false;
-    const auto& range = info->subresourceRange;
-    *key = ViewKey(info->image, conversion->conversion, info->flags, info->viewType, info->format,
-        info->components.r, info->components.g, info->components.b, info->components.a,
-        range.aspectMask, range.baseMipLevel, range.levelCount, range.baseArrayLayer, range.layerCount);
-    return true;
-}
-VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice device, const VkImageViewCreateInfo* info,
-    const VkAllocationCallbacks* allocator, VkImageView* view) {
-    ViewKey key;
-    if (!view || !ShareableView(info, allocator, &key))
-        return DriverCreateView(device, info, allocator, view);
-    const std::lock_guard<std::mutex> lock(viewMutex);
-    const auto existing = viewByKey.find(key);
-    if (existing != viewByKey.end()) {
-        ++sharedViews[existing->second].users;
-        *view = existing->second;
-        return VK_SUCCESS;
-    }
-    const auto result = DriverCreateView(device, info, allocator, view);
-    if (result != VK_SUCCESS)
-        return result;
-    try {
-        sharedViews[*view] = SharedView{key, 1, false};
-        viewByKey[key] = *view;
-    } catch (...) {
-        // Out of memory: leave this view unshared, exactly as FFmpeg expects.
-        sharedViews.erase(*view);
-    }
-    return result;
-}
-VKAPI_ATTR void VKAPI_CALL DestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
-    {
-        const std::lock_guard<std::mutex> lock(viewMutex);
-        const auto shared = sharedViews.find(view);
-        if (shared != sharedViews.end()) {
-            if (shared->second.users) --shared->second.users;
-            if (!shared->second.retired || shared->second.users)
-                return;  // Still wanted by the decoder session or another picture
-            sharedViews.erase(shared);
-        }
-    }
-    DriverDestroyView(device, view, allocator);
-}
-VKAPI_ATTR void VKAPI_CALL DestroyConversion(VkDevice device, VkSamplerYcbcrConversion conversion,
-    const VkAllocationCallbacks* allocator) {
-    {
-        // The decoder is closing: release its idle views before the conversion
-        // they were created with, and stop sharing any that are still in use.
-        const std::lock_guard<std::mutex> lock(viewMutex);
-        for (auto shared = sharedViews.begin(); shared != sharedViews.end();) {
-            if (shared->second.retired || std::get<1>(shared->second.key) != conversion) { ++shared; continue; }
-            viewByKey.erase(shared->second.key);
-            if (shared->second.users) {
-                shared->second.retired = true;
-                ++shared;
-            } else {
-                DriverDestroyView(device, shared->first, nullptr);
-                shared = sharedViews.erase(shared);
-            }
-        }
-    }
-    functions.vkDestroySamplerYcbcrConversion(device, conversion, allocator);
 }
 VKAPI_ATTR VkResult VKAPI_CALL Submit(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
     const auto id = Begin("vkQueueSubmit2", [&](auto& out) {
@@ -363,12 +325,8 @@ VKAPI_ATTR VkResult VKAPI_CALL Submit(VkQueue queue, uint32_t count, const VkSub
 PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original) {
     if (!original) return nullptr; // Never advertise an unsupported entry point.
 #define MAP(api, wrapper) if (std::strcmp(name, #api) == 0 && functions.api) return reinterpret_cast<PFN_vkVoidFunction>(wrapper)
-    // Image view sharing applies to every GPU and does not depend on tracing.
-    MAP(vkCreateImageView, CreateView);
-    MAP(vkDestroyImageView, DestroyView);
-    MAP(vkDestroySamplerYcbcrConversion, DestroyConversion);
-    if (std::strcmp(name, "vkDestroySamplerYcbcrConversionKHR") == 0 && functions.vkDestroySamplerYcbcrConversion)
-        return reinterpret_cast<PFN_vkVoidFunction>(DestroyConversion);
+    // Decoding always goes through the permanent copy; the rest is tracing only.
+    MAP(vkCmdDecodeVideoKHR, Decode);
     if (!VulkanDecodeTraceEnabled()) return original;
     MAP(vkCreateVideoSessionKHR, CreateSession);
     MAP(vkDestroyVideoSessionKHR, DestroySession);
@@ -377,8 +335,9 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction original) {
     MAP(vkDestroyVideoSessionParametersKHR, DestroyParameters);
     MAP(vkCmdBeginVideoCodingKHR, BeginCoding);
     MAP(vkCmdControlVideoCodingKHR, ControlCoding);
-    MAP(vkCmdDecodeVideoKHR, Decode);
     MAP(vkCmdEndVideoCodingKHR, EndCoding);
+    MAP(vkCreateImageView, CreateView);
+    MAP(vkDestroyImageView, DestroyView);
     MAP(vkQueueSubmit2, Submit);
     if (std::strcmp(name, "vkQueueSubmit2KHR") == 0 && functions.vkQueueSubmit2)
         return reinterpret_cast<PFN_vkVoidFunction>(Submit);
@@ -420,14 +379,11 @@ void InstallVulkanDecodeHooks(AVVulkanDeviceContext* context) {
     TRACE_FUNCTIONS(LOAD)
     if (!functions.vkQueueSubmit2)
         functions.vkQueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(deviceProc(context->act_dev, "vkQueueSubmit2KHR"));
-    if (!functions.vkDestroySamplerYcbcrConversion)
-        functions.vkDestroySamplerYcbcrConversion = reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(
-            deviceProc(context->act_dev, "vkDestroySamplerYcbcrConversionKHR"));
 #undef LOAD
 #undef TRACE_FUNCTIONS
     context->get_proc_addr = InstanceProc;
-    if (functions.vkCreateImageView && functions.vkDestroyImageView && functions.vkDestroySamplerYcbcrConversion)
-        Logger::Instance()->Log("Vulkan decode image views are shared per image", Logger::LevelInfo);
+    if (functions.vkCmdDecodeVideoKHR)
+        Logger::Instance()->Log("Vulkan decode uses permanent picture structures", Logger::LevelInfo);
     if (VulkanDecodeTraceEnabled())
         Logger::Instance()->Log("Vulkan decode trace enabled: unsampled driver-call diagnostics; normal GPU synchronization unchanged",
                             Logger::LevelInfo);
