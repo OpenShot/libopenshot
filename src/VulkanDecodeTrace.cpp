@@ -196,7 +196,8 @@ VKAPI_ATTR void VKAPI_CALL ControlCoding(VkCommandBuffer command, const VkVideoC
     functions.vkCmdControlVideoCodingKHR(command, info);
     End(id, "vkCmdControlVideoCodingKHR");
 }
-// Intel's Windows driver does not copy the handles out of VkVideoDecodeInfoKHR.
+// INTEL DRIVER WORKAROUND (Windows, seen in 32.0.101.6790 and .9033):
+// Intel's driver does not copy the handles out of VkVideoDecodeInfoKHR.
 // It keeps the addresses of the bitstream buffer and image view fields inside
 // the caller's structures and reads them again on later decodes: a keyframe
 // reuses the output picture record saved by the session's first decode. FFmpeg
@@ -216,6 +217,11 @@ struct StableDecode {
     VkVideoPictureResourceInfoKHR setupPicture;
     std::array<VkVideoReferenceSlotInfoKHR, capacity> references;
     std::array<VkVideoPictureResourceInfoKHR, capacity> pictures;
+#ifdef VK_KHR_video_decode_av1
+    VkVideoDecodeAV1PictureInfoKHR av1;
+    StdVideoDecodeAV1PictureInfo av1Picture;
+    StdVideoAV1FilmGrain noFilmGrain{};
+#endif
 };
 StableDecode& stableDecode = *new StableDecode;
 
@@ -226,6 +232,22 @@ bool CopyDecode(const VkVideoDecodeInfoKHR& source, StableDecode& stable) {
         (source.referenceSlotCount && !source.pReferenceSlots))
         return false;
     stable.info = source;
+#ifdef VK_KHR_video_decode_av1
+    // INTEL DRIVER WORKAROUND (Windows, seen in 32.0.101.6790 and .9033):
+    // the driver reads the AV1 film grain parameters without checking the
+    // pointer, and crashes on the null FFmpeg passes for frames that apply no
+    // film grain. Point it at empty parameters instead. Other drivers ignore
+    // them when apply_grain is 0.
+    const auto* av1 = static_cast<const VkVideoDecodeAV1PictureInfoKHR*>(source.pNext);
+    if (av1 && av1->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR &&
+        av1->pStdPictureInfo && !av1->pStdPictureInfo->pFilmGrain) {
+        stable.av1Picture = *av1->pStdPictureInfo;
+        stable.av1Picture.pFilmGrain = &stable.noFilmGrain;
+        stable.av1 = *av1;
+        stable.av1.pStdPictureInfo = &stable.av1Picture;
+        stable.info.pNext = &stable.av1;
+    }
+#endif
     stable.setupPicture = source.dstPictureResource;
     if (source.pSetupReferenceSlot) {
         stable.setup = *source.pSetupReferenceSlot;

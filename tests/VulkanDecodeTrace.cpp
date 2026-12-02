@@ -184,6 +184,36 @@ TEST_CASE("Vulkan decode hooks give the driver permanent structures and preserve
     CHECK(*keptReference == keyPicture.imageViewBinding);
     CHECK(*keptBitstream == keyframe.srcBuffer);
 
+#ifdef VK_KHR_video_decode_av1
+    // AV1 without film grain: the driver gets empty parameters, never null.
+    StdVideoDecodeAV1PictureInfo av1Picture{};
+    av1Picture.OrderHint = 7;
+    VkVideoDecodeAV1PictureInfoKHR av1{VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR};
+    av1.pStdPictureInfo = &av1Picture;
+    av1.tileCount = 3;
+    keyframe.pNext = &av1;
+    tracedDecode(command, &keyframe);
+    const auto* sentAv1 = static_cast<const VkVideoDecodeAV1PictureInfoKHR*>(receivedDecode->pNext);
+    REQUIRE(sentAv1);
+    CHECK(sentAv1->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR);
+    CHECK(sentAv1->tileCount == 3);
+    REQUIRE(sentAv1->pStdPictureInfo);
+    CHECK(sentAv1->pStdPictureInfo->OrderHint == 7);
+    REQUIRE(sentAv1->pStdPictureInfo->pFilmGrain);
+    CHECK(sentAv1->pStdPictureInfo->pFilmGrain->flags.update_grain == 0);
+    CHECK(av1Picture.pFilmGrain == nullptr);
+
+    // AV1 with film grain is passed through untouched.
+    StdVideoAV1FilmGrain grain{};
+    av1Picture.pFilmGrain = &grain;
+    tracedDecode(command, &keyframe);
+    CHECK(receivedDecode->pNext == &av1);
+    CHECK(decodeCalls == 28);
+#else
+    tracedDecode(command, &keyframe);
+    tracedDecode(command, &keyframe);
+#endif
+
     // More references than the copy holds: the caller's structures are used.
     std::vector<VkVideoReferenceSlotInfoKHR> many(65, slot);
     decode.referenceSlotCount = 65;
@@ -192,7 +222,7 @@ TEST_CASE("Vulkan decode hooks give the driver permanent structures and preserve
     CHECK(receivedDecode == &decode);
     decode.referenceSlotCount = 1;
     decode.pReferenceSlots = &slot;
-    CHECK(decodeCalls == 27);
+    CHECK(decodeCalls == 29);
     CHECK(beginCalls == 1);
     CHECK(endCalls == 1);
     CHECK(decode.pReferenceSlots == &slot);
