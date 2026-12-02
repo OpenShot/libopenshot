@@ -957,7 +957,25 @@ TEST_CASE( "Hardware decode failures recover one file at a time", "[libopenshot]
 	CHECK(ChooseHardwareDecodeRecovery(false, false, false) == HardwareDecodeRecovery::UseSoftware);
 }
 
-#if USE_HW_ACCEL
+// Builds without GPU frames keep one hardware-decode switch for all readers,
+// which a Windows DLL does not export to the tests.
+#if USE_HW_ACCEL && (defined(OPENSHOT_ENABLE_GPU_FRAME) || !defined(_WIN32))
+#ifndef OPENSHOT_ENABLE_GPU_FRAME
+extern int hw_de_on;
+#endif
+
+// Stand in for a reader that is decoding on the GPU; no GPU is needed to
+// exercise the recovery itself.
+static void PretendHardwareDecode(FFmpegReader& reader, bool active)
+{
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+	reader.hw_de_on = active;
+#else
+	hw_de_on = active;
+#endif
+	reader.hw_de_supported = active;
+}
+
 TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes on the CPU", "[libopenshot][ffmpegreader][hardware]" )
 {
 	HardwareDecoderSettingsGuard guard;
@@ -969,15 +987,8 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 	r.Open();
 	const auto expected = r.GetFrame(10)->GetImage()->copy();
 
-	// Stand in for a reader that is decoding on the GPU; no GPU is needed to
-	// exercise the recovery itself.
-	auto pretend_hardware_decode = [&r]() {
-		r.hw_de_on = 1;
-		r.hw_de_supported = 1;
-	};
-
 	// Errors that do not break the decoder leave the reader alone.
-	pretend_hardware_decode();
+	PretendHardwareDecode(r, true);
 	r.NoteHardwareDecodeFailure(AVERROR(EAGAIN), "test");
 	r.NoteHardwareDecodeFailure(AVERROR_EOF, "test");
 	CHECK_FALSE(r.hw_decode_failed);
@@ -995,7 +1006,7 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 	CHECK(*r.GetFrame(10)->GetImage() == expected);
 
 	// A second broken decoder moves this file to the CPU for good.
-	pretend_hardware_decode();
+	PretendHardwareDecode(r, true);
 	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
 	CHECK(r.ReopenWithoutHardwareDecode(10));
 	CHECK(r.force_sw_decode);
@@ -1003,18 +1014,18 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 	CHECK(*r.GetFrame(10)->GetImage() == expected);
 
 	// Once on the CPU, later errors are not treated as hardware failures.
-	pretend_hardware_decode();
+	PretendHardwareDecode(r, true);
 	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
 	CHECK_FALSE(r.hw_decode_failed);
 	CHECK_FALSE(r.ReopenWithoutHardwareDecode(10));
+	PretendHardwareDecode(r, false);
 	r.Close();
 
 	// A stream the GPU cannot start decoding (repeated invalid data before any
 	// frame) goes straight to the CPU without a GPU retry.
 	FFmpegReader unsupported(path.str());
 	unsupported.Open();
-	unsupported.hw_de_on = 1;
-	unsupported.hw_de_supported = 1;
+	PretendHardwareDecode(unsupported, true);
 	unsupported.packet_status.video_decoded = 0;
 	for (int attempt = 0; attempt < 2; ++attempt)
 		unsupported.NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "test");
@@ -1026,6 +1037,7 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 	CHECK(unsupported.force_sw_decode);
 	CHECK_FALSE(unsupported.hw_decode_retried);
 	CHECK(unsupported.GetFrame(1) != nullptr);
+	PretendHardwareDecode(unsupported, false);
 	unsupported.Close();
 }
 
