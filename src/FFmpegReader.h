@@ -78,6 +78,31 @@ namespace openshot {
 		}
 	};
 
+#ifndef SWIG
+	/// How a reader recovers after its hardware decoder fails.
+	enum class HardwareDecodeRecovery {
+		RetryHardware,	///< Reopen on the GPU with a fresh decoder
+		UseSoftware		///< Reopen this reader with CPU decoding
+	};
+
+	/// True for errors that mean the hardware decoder itself broke (a failed
+	/// driver call), not that it needs more input or was given a damaged packet.
+	/// Sending it more packets after one of these is not safe.
+	inline bool IsHardwareDecodeHardFailure(int error) {
+		return error == AVERROR_EXTERNAL;
+	}
+
+	/// A hard failure gets one retry on the GPU per reader, because a fresh decoder
+	/// can clear it. Anything else, a second hard failure, or a lost GPU
+	/// device moves that one reader to the CPU.
+	inline HardwareDecodeRecovery ChooseHardwareDecodeRecovery(
+			bool hard_failure, bool already_retried, bool device_lost) {
+		return (hard_failure && !already_retried && !device_lost)
+			? HardwareDecodeRecovery::RetryHardware
+			: HardwareDecodeRecovery::UseSoftware;
+	}
+#endif
+
 	/**
 	 * @brief This class uses the FFmpeg libraries, to open video files and audio files, and return
 	 * openshot::Frame objects for any frame in the file.
@@ -185,6 +210,8 @@ namespace openshot {
 		int hw_de_supported = 0;	// Is set by FFmpegReader
 		bool force_sw_decode = false;
 		bool hw_decode_failed = false;
+		bool hw_decode_hard_failure = false;	///< The pending failure came from the decoder itself (e.g. a driver error)
+		bool hw_decode_retried = false;		///< This reader already used its one GPU retry
 		int hw_decode_error_count = 0;
 		bool hw_decode_succeeded = false;
 #if USE_HW_ACCEL
@@ -220,7 +247,9 @@ namespace openshot {
 		/// Get an AVFrame (if any)
 		bool GetAVFrame();
 
-		/// Reopen the current reader with software decode after hardware decode fails
+		/// Reopen the current reader after hardware decode fails: once more on the
+		/// GPU after a hard decoder error, otherwise with software decode. Only this
+		/// reader is affected; other files keep decoding on the GPU.
 		bool ReopenWithoutHardwareDecode(int64_t requested_frame);
 
 		/// Get the next packet (if any)

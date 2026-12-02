@@ -281,6 +281,7 @@ void FFmpegReader::Open() {
 			vulkan_processor.reset();
 #endif
 			hw_decode_failed = false;
+			hw_decode_hard_failure = false;
 			hw_decode_error_count = 0;
 			hw_decode_succeeded = false;
 			Logger::Instance()->AppendDebugMethod("Decode hardware acceleration settings", "hw_de_on", hw_de_on, "HARDWARE_DECODER", openshot::Settings::Instance()->HARDWARE_DECODER);
@@ -1683,6 +1684,15 @@ bool FFmpegReader::GetAVFrame() {
 		if (!hw_de_on || !hw_de_supported || force_sw_decode) {
 			return;
 		}
+		if (IsHardwareDecodeHardFailure(err)) {
+			// The decoder is broken from here on; reopen before sending it anything else.
+			Logger::Instance()->Log(
+				std::string("GPU decode failed during ") + stage + " [" + av_err2string(err) + "]; " + path,
+				Logger::LevelWarning);
+			hw_decode_failed = true;
+			hw_decode_hard_failure = true;
+			return;
+		}
 		if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {
 			hw_decode_error_count++;
 			Logger::Instance()->AppendDebugMethod(
@@ -1751,8 +1761,9 @@ bool FFmpegReader::GetAVFrame() {
 
 		// Always try and receive a packet, if not EOF.
 		// Even if the above avcodec_send_packet failed to send,
-		// we might still need to receive a packet.
-		int receive_frame_err = 0;
+		// we might still need to receive a packet. The exception is a
+		// hardware decoder that just broke: leave it alone until it is reopened.
+		int receive_frame_err = hw_decode_hard_failure ? AVERROR_EXTERNAL : 0;
 		AVFrame *decoded_frame = next_frame;
 		AVFrame *next_frame2;
 #if USE_HW_ACCEL
@@ -2011,8 +2022,21 @@ bool FFmpegReader::ReopenWithoutHardwareDecode(int64_t requested_frame) {
 		"video_packets_decoded", packet_status.video_decoded,
 		"hw_decode_error_count", hw_decode_error_count);
 
-	force_sw_decode = true;
+	bool device_lost = false;
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+	device_lost = VulkanDeviceLost();
+#endif
+	const bool retry_hardware = ChooseHardwareDecodeRecovery(
+		hw_decode_hard_failure, hw_decode_retried, device_lost) == HardwareDecodeRecovery::RetryHardware;
+	if (retry_hardware)
+		hw_decode_retried = true;
+	else
+		force_sw_decode = true;
+	Logger::Instance()->Log(
+		std::string(retry_hardware ? "GPU decode retry with a new decoder: " : "GPU decode fallback to CPU for this file: ") + path,
+		Logger::LevelWarning);
 	hw_decode_failed = false;
+	hw_decode_hard_failure = false;
 	hw_decode_error_count = 0;
 
 	Close();

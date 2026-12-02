@@ -938,6 +938,25 @@ TEST_CASE("Initial video gap preserves decoded pictures and survives seeking", "
 	normal.Close();
 }
 
+TEST_CASE( "Hardware decode failures recover one file at a time", "[libopenshot][ffmpegreader][hardware]" )
+{
+	// Only a broken decoder (a failed driver call) counts as a hard failure.
+	CHECK(IsHardwareDecodeHardFailure(AVERROR_EXTERNAL));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(0));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(EAGAIN)));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR_EOF));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(EINVAL)));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(ENOMEM)));
+
+	// The first hard failure retries on the GPU; a repeat moves the file to the CPU.
+	CHECK(ChooseHardwareDecodeRecovery(true, false, false) == HardwareDecodeRecovery::RetryHardware);
+	CHECK(ChooseHardwareDecodeRecovery(true, true, false) == HardwareDecodeRecovery::UseSoftware);
+	// A lost GPU device and unsupported streams never retry on the GPU.
+	CHECK(ChooseHardwareDecodeRecovery(true, false, true) == HardwareDecodeRecovery::UseSoftware);
+	CHECK(ChooseHardwareDecodeRecovery(false, false, false) == HardwareDecodeRecovery::UseSoftware);
+}
+
 TEST_CASE( "HardwareDecodeSuccessful_IsFalse_WhenHardwareDecodeIsDisabled", "[libopenshot][ffmpegreader][hardware]" )
 {
 	HardwareDecoderSettingsGuard guard;
