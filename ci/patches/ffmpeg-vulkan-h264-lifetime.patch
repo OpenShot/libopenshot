@@ -1,0 +1,24 @@
+From: Hans-Kristian Arntzen
+Subject: avcodec/h264: release hardware picture data before its frame buffers
+
+Backport the H.264 part of upstream FFmpeg PR #23803 to 7.1.3.
+https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/23803
+
+The Vulkan picture cleanup waits on the frame's semaphore without owning a
+reference to it. Keep the frame buffers alive until that cleanup completes.
+FFmpeg 7.1 uses ff_refstruct_unref rather than av_refstruct_unref.
+
+diff --git a/libavcodec/h264_picture.c b/libavcodec/h264_picture.c
+--- a/libavcodec/h264_picture.c
++++ b/libavcodec/h264_picture.c
+@@ -44,9 +44,9 @@ void ff_h264_unref_picture(H264Picture *pic)
+     if (!pic->f || !pic->f->buf[0])
+         return;
+ 
++    ff_refstruct_unref(&pic->hwaccel_picture_private);
+     ff_thread_release_ext_buffer(&pic->tf);
+     av_frame_unref(pic->f_grain);
+-    ff_refstruct_unref(&pic->hwaccel_picture_private);
+ 
+     ff_refstruct_unref(&pic->qscale_table_base);
+     ff_refstruct_unref(&pic->mb_type_base);

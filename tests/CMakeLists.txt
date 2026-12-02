@@ -108,6 +108,9 @@ set(OPENSHOT_TESTS
 
 if(ENABLE_GPU_FRAME)
   list(APPEND OPENSHOT_TESTS VulkanCompositor VulkanPresentation VulkanDeviceLost)
+  if(NOT APPLE)
+    list(APPEND OPENSHOT_TESTS VulkanDecodeTrace)
+  endif()
 endif()
 
 # The SIGPIPE crash-handler test is POSIX-only. Do not create an empty
@@ -182,6 +185,14 @@ foreach(tname ${OPENSHOT_TESTS})
     openshot_catch2
     openshot
   )
+  if(tname STREQUAL "VulkanPresentation")
+    # Exercise the real queued QImage delivery used by the editor's preview.
+    # Qt was discovered in src/; AUTOMOC also needs its version in this scope.
+    string(REGEX MATCH "^[0-9]+" presentation_qt_major "${QT_VERSION_STR}")
+    find_package(Qt${presentation_qt_major} REQUIRED COMPONENTS Core)
+    target_link_libraries(openshot-${tname}-test Qt${presentation_qt_major}::Core)
+    set_target_properties(openshot-${tname}-test PROPERTIES AUTOMOC ON)
+  endif()
 
   set(test_properties
     LABELS ${tname}

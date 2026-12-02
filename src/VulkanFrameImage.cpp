@@ -125,6 +125,15 @@ int64_t VulkanFrameImage::GetBytes() const {
 }
 QImage VulkanFrameImage::Materialize() const {
     std::lock_guard<std::mutex> lock(impl->mutex);
+    static std::atomic<uint64_t> trace_count{0};
+    const auto trace_id = GpuDebug() ? ++trace_count : 0;
+    const bool trace = trace_id && (trace_id <= 20 || trace_id % 100 == 0);
+    const auto checkpoint = [&](const auto& stage) {
+        if (trace)
+            Logger::Instance()->Log("GPU CPU image " + std::to_string(trace_id) + ": " + stage,
+                                    Logger::LevelInfo);
+    };
+    if (trace) checkpoint("readback begin; size=" + std::to_string(GetWidth()) + "x" + std::to_string(GetHeight()));
     auto cpu = AllocateFrame();
 #ifdef __APPLE__
     if (IsMacVulkanFrame(impl->frame.get()))
@@ -135,6 +144,13 @@ QImage VulkanFrameImage::Materialize() const {
         const int result = av_hwframe_transfer_data(cpu.get(), impl->frame.get(), 0);
         if (result < 0) LogReadbackFailure(impl->frame.get(), result);
         Check(result, "Read back Vulkan frame");
+    }
+    if (trace) {
+        const char* format = av_get_pix_fmt_name(AVPixelFormat(cpu->format));
+        checkpoint("readback complete; size=" + std::to_string(cpu->width) + "x" +
+                   std::to_string(cpu->height) + "; format=" + (format ? format : "unknown") +
+                   "; strides=" + std::to_string(cpu->linesize[0]) + "," +
+                   std::to_string(cpu->linesize[1]) + "," + std::to_string(cpu->linesize[2]));
     }
     const auto readbacks = readback_count.fetch_add(1,std::memory_order_relaxed) + 1;
     gpu_metrics::Record(gpu_metrics::Readback);
@@ -147,6 +163,7 @@ QImage VulkanFrameImage::Materialize() const {
     Check(av_frame_copy_props(cpu.get(), impl->frame.get()), "Copy Vulkan frame metadata");
     QImage result(GetWidth(), GetHeight(), QImage::Format_RGBA8888);
     if (result.isNull()) throw std::bad_alloc();
+    checkpoint("color converter begin");
     auto* scaler = sws_getContext(cpu->width, cpu->height, AVPixelFormat(cpu->format),
         result.width(), result.height(), AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!scaler) throw std::runtime_error("Unable to create Vulkan readback color converter");
@@ -163,9 +180,14 @@ QImage VulkanFrameImage::Materialize() const {
         coefficients, 1, 0, 1 << 16, 1 << 16), "Set readback color conversion");
     uint8_t* output[] = {result.bits(), nullptr, nullptr, nullptr};
     int strides[] = {result.bytesPerLine(), 0, 0, 0};
+    checkpoint("pixel conversion begin");
     Check(sws_scale(scaler, cpu->data, cpu->linesize, 0, cpu->height, output, strides), "Convert readback pixels");
-    if (impl->premultiplied) return QImage(result.constBits(), result.width(), result.height(), result.bytesPerLine(), QImage::Format_RGBA8888_Premultiplied).copy();
-    return result.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    checkpoint("pixel conversion complete; QImage conversion begin");
+    QImage converted = impl->premultiplied
+        ? QImage(result.constBits(), result.width(), result.height(), result.bytesPerLine(), QImage::Format_RGBA8888_Premultiplied).copy()
+        : result.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    checkpoint("QImage conversion complete");
+    return converted;
 }
 struct VulkanFrameProcessor::Impl {};
 VulkanFrameProcessor::VulkanFrameProcessor() : impl(new Impl) {}

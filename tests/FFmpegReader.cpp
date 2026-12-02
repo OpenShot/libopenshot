@@ -938,6 +938,111 @@ TEST_CASE("Initial video gap preserves decoded pictures and survives seeking", "
 	normal.Close();
 }
 
+TEST_CASE( "Hardware decode failures recover one file at a time", "[libopenshot][ffmpegreader][hardware]" )
+{
+	// Only a broken decoder (a failed driver call) counts as a hard failure.
+	CHECK(IsHardwareDecodeHardFailure(AVERROR_EXTERNAL));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(0));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(EAGAIN)));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR_EOF));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(EINVAL)));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(ENOMEM)));
+
+	// The first hard failure retries on the GPU; a repeat moves the file to the CPU.
+	CHECK(ChooseHardwareDecodeRecovery(true, false, false) == HardwareDecodeRecovery::RetryHardware);
+	CHECK(ChooseHardwareDecodeRecovery(true, true, false) == HardwareDecodeRecovery::UseSoftware);
+	// A lost GPU device and unsupported streams never retry on the GPU.
+	CHECK(ChooseHardwareDecodeRecovery(true, false, true) == HardwareDecodeRecovery::UseSoftware);
+	CHECK(ChooseHardwareDecodeRecovery(false, false, false) == HardwareDecodeRecovery::UseSoftware);
+}
+
+// Builds without GPU frames keep one hardware-decode switch for all readers,
+// which a Windows DLL does not export to the tests.
+#if USE_HW_ACCEL && (defined(OPENSHOT_ENABLE_GPU_FRAME) || !defined(_WIN32))
+#ifndef OPENSHOT_ENABLE_GPU_FRAME
+extern int hw_de_on;
+#endif
+
+// Stand in for a reader that is decoding on the GPU; no GPU is needed to
+// exercise the recovery itself.
+static void PretendHardwareDecode(FFmpegReader& reader, bool active)
+{
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+	reader.hw_de_on = active;
+#else
+	hw_de_on = active;
+#endif
+	reader.hw_de_supported = active;
+}
+
+TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes on the CPU", "[libopenshot][ffmpegreader][hardware]" )
+{
+	HardwareDecoderSettingsGuard guard;
+	Settings::Instance()->HARDWARE_DECODER = 0;
+
+	std::stringstream path;
+	path << TEST_MEDIA_PATH << "sintel_trailer-720p.mp4";
+	FFmpegReader r(path.str());
+	r.Open();
+	const auto expected = r.GetFrame(10)->GetImage()->copy();
+
+	// Errors that do not break the decoder leave the reader alone.
+	PretendHardwareDecode(r, true);
+	r.NoteHardwareDecodeFailure(AVERROR(EAGAIN), "test");
+	r.NoteHardwareDecodeFailure(AVERROR_EOF, "test");
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK_FALSE(r.ReopenWithoutHardwareDecode(10));
+
+	// The first broken decoder is replaced by a new one, still allowed on the GPU.
+	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK(r.hw_decode_failed);
+	CHECK(r.hw_decode_hard_failure);
+	CHECK(r.ReopenWithoutHardwareDecode(10));
+	CHECK(r.hw_decode_retried);
+	CHECK_FALSE(r.force_sw_decode);
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK_FALSE(r.hw_decode_hard_failure);
+	CHECK(*r.GetFrame(10)->GetImage() == expected);
+
+	// A second broken decoder moves this file to the CPU for good.
+	PretendHardwareDecode(r, true);
+	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK(r.ReopenWithoutHardwareDecode(10));
+	CHECK(r.force_sw_decode);
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK(*r.GetFrame(10)->GetImage() == expected);
+
+	// Once on the CPU, later errors are not treated as hardware failures.
+	PretendHardwareDecode(r, true);
+	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK_FALSE(r.ReopenWithoutHardwareDecode(10));
+	PretendHardwareDecode(r, false);
+	r.Close();
+
+	// A stream the GPU cannot start decoding (repeated invalid data before any
+	// frame) goes straight to the CPU without a GPU retry.
+	FFmpegReader unsupported(path.str());
+	unsupported.Open();
+	PretendHardwareDecode(unsupported, true);
+	unsupported.packet_status.video_decoded = 0;
+	for (int attempt = 0; attempt < 2; ++attempt)
+		unsupported.NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "test");
+	CHECK_FALSE(unsupported.hw_decode_failed);
+	unsupported.NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "test");
+	CHECK(unsupported.hw_decode_failed);
+	CHECK_FALSE(unsupported.hw_decode_hard_failure);
+	CHECK(unsupported.ReopenWithoutHardwareDecode(1));
+	CHECK(unsupported.force_sw_decode);
+	CHECK_FALSE(unsupported.hw_decode_retried);
+	CHECK(unsupported.GetFrame(1) != nullptr);
+	PretendHardwareDecode(unsupported, false);
+	unsupported.Close();
+}
+
+#endif // USE_HW_ACCEL
+
 TEST_CASE( "HardwareDecodeSuccessful_IsFalse_WhenHardwareDecodeIsDisabled", "[libopenshot][ffmpegreader][hardware]" )
 {
 	HardwareDecoderSettingsGuard guard;

@@ -37,6 +37,9 @@ extern "C" {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
+#ifndef __APPLE__
+#include "VulkanDecodeTrace.h"
+#endif
 #endif
 #include "Exceptions.h"
 #include "MemoryTrim.h"
@@ -278,6 +281,7 @@ void FFmpegReader::Open() {
 			vulkan_processor.reset();
 #endif
 			hw_decode_failed = false;
+			hw_decode_hard_failure = false;
 			hw_decode_error_count = 0;
 			hw_decode_succeeded = false;
 			Logger::Instance()->AppendDebugMethod("Decode hardware acceleration settings", "hw_de_on", hw_de_on, "HARDWARE_DECODER", openshot::Settings::Instance()->HARDWARE_DECODER);
@@ -875,9 +879,21 @@ void FFmpegReader::Close() {
 		// Close the video codec
 		if (pCodecCtx) {
 			if(avcodec_is_open(pCodecCtx)) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("close flush begin", this, pCodecCtx, nullptr);
+#endif
 				avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("close flush complete", this, pCodecCtx, nullptr);
+#endif
 			}
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("close codec begin", this, pCodecCtx, nullptr);
+#endif
 			AV_FREE_CONTEXT(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("close codec complete", this, nullptr, nullptr);
+#endif
 #if USE_HW_ACCEL
 			if (hw_de_on) {
 				if (hw_device_ctx) {
@@ -1401,6 +1417,9 @@ std::shared_ptr<Frame> FFmpegReader::GetFrameInternal(int64_t requested_frame) {
 
 		// Prevent async calls to the remainder of this code
 		const std::lock_guard<std::recursive_mutex> lock(getFrameMutex);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+        TraceVulkanDecoderCall("get frame", this, pCodecCtx, nullptr, 0, requested_frame);
+#endif
 
 #if USE_HW_ACCEL && defined(OPENSHOT_ENABLE_GPU_FRAME)
 		// A lost GPU device cannot decode; reopen this reader on the CPU.
@@ -1693,30 +1712,39 @@ int FFmpegReader::GetNextPacket() {
 	return found_packet;
 }
 
+void FFmpegReader::NoteHardwareDecodeFailure(int err, const char* stage) {
+#if USE_HW_ACCEL
+	if (!hw_de_on || !hw_de_supported || force_sw_decode) {
+		return;
+	}
+	if (IsHardwareDecodeHardFailure(err)) {
+		// The decoder is broken from here on; reopen before sending it anything else.
+		Logger::Instance()->Log(
+			std::string("GPU decode failed during ") + stage + " [" + av_err2string(err) + "]; " + path,
+			Logger::LevelWarning);
+		hw_decode_failed = true;
+		hw_decode_hard_failure = true;
+		return;
+	}
+	if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {
+		hw_decode_error_count++;
+		Logger::Instance()->AppendDebugMethod(
+			std::string("FFmpegReader::GetAVFrame (hardware decode failure candidate during ") + stage + ")",
+			"error_count", hw_decode_error_count,
+			"error", err);
+		if (hw_decode_error_count >= 3) {
+			hw_decode_failed = true;
+		}
+	}
+#else
+	(void) err;
+	(void) stage;
+#endif
+}
+
 // Get an AVFrame (if any)
 bool FFmpegReader::GetAVFrame() {
 	int frameFinished = 0;
-	auto note_hw_decode_failure = [&](int err, const char* stage) {
-#if USE_HW_ACCEL
-		if (!hw_de_on || !hw_de_supported || force_sw_decode) {
-			return;
-		}
-		if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {
-			hw_decode_error_count++;
-			Logger::Instance()->AppendDebugMethod(
-				std::string("FFmpegReader::GetAVFrame (hardware decode failure candidate during ") + stage + ")",
-				"error_count", hw_decode_error_count,
-				"error", err);
-			if (hw_decode_error_count >= 3) {
-				hw_decode_failed = true;
-			}
-		}
-#else
-		(void) err;
-		(void) stage;
-#endif
-	};
-
 	// Decode video frame
 	AVFrame *next_frame = AV_ALLOCATE_FRAME();
 
@@ -1724,7 +1752,13 @@ bool FFmpegReader::GetAVFrame() {
 	int send_packet_err = 0;
 	int64_t send_packet_pts = 0;
 	if ((packet && packet->stream_index == videoStream) || !packet) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+        TraceVulkanDecoderCall("send packet begin", this, pCodecCtx, packet);
+#endif
 		send_packet_err = avcodec_send_packet(pCodecCtx, packet);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+        TraceVulkanDecoderCall("send packet complete", this, pCodecCtx, packet, send_packet_err);
+#endif
 
 		if (packet && send_packet_err >= 0) {
 			send_packet_pts = GetPacketPTS();
@@ -1748,7 +1782,7 @@ bool FFmpegReader::GetAVFrame() {
 	#endif // USE_HW_ACCEL
 		if (send_packet_err < 0 && send_packet_err != AVERROR_EOF) {
 			Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (send packet: Not sent [" + av_err2string(send_packet_err) + "])", "send_packet_err", send_packet_err, "send_packet_pts", send_packet_pts);
-			note_hw_decode_failure(send_packet_err, "send_packet");
+			NoteHardwareDecodeFailure(send_packet_err, "send_packet");
 			if (send_packet_err == AVERROR(EAGAIN)) {
 				hold_packet = true;
 				Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (send packet: AVERROR(EAGAIN): user must read output with avcodec_receive_frame()", "send_packet_pts", send_packet_pts);
@@ -1763,8 +1797,9 @@ bool FFmpegReader::GetAVFrame() {
 
 		// Always try and receive a packet, if not EOF.
 		// Even if the above avcodec_send_packet failed to send,
-		// we might still need to receive a packet.
-		int receive_frame_err = 0;
+		// we might still need to receive a packet. The exception is a
+		// hardware decoder that just broke: leave it alone until it is reopened.
+		int receive_frame_err = hw_decode_hard_failure ? AVERROR_EXTERNAL : 0;
 		AVFrame *decoded_frame = next_frame;
 		AVFrame *next_frame2;
 #if USE_HW_ACCEL
@@ -1778,22 +1813,40 @@ bool FFmpegReader::GetAVFrame() {
 		}
 		pFrame = AV_ALLOCATE_FRAME();
 		while (receive_frame_err >= 0) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("receive frame begin", this, pCodecCtx, nullptr);
+#endif
 			receive_frame_err = avcodec_receive_frame(pCodecCtx, next_frame2);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+            TraceVulkanDecoderCall("receive frame complete", this, pCodecCtx, nullptr, receive_frame_err);
+#endif
 
 			if (receive_frame_err != 0) {
 				Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (receive frame: frame not ready yet from decoder [\" + av_err2string(receive_frame_err) + \"])", "receive_frame_err", receive_frame_err, "send_packet_pts", send_packet_pts);
-				note_hw_decode_failure(receive_frame_err, "receive_frame");
+				NoteHardwareDecodeFailure(receive_frame_err, "receive_frame");
 
 				if (receive_frame_err == AVERROR_EOF) {
 					Logger::Instance()->AppendDebugMethod(
 							"FFmpegReader::GetAVFrame (receive frame: AVERROR_EOF: EOF detected from decoder, flushing buffers)", "send_packet_pts", send_packet_pts);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("EOF flush begin", this, pCodecCtx, nullptr);
+#endif
 					avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("EOF flush complete", this, pCodecCtx, nullptr);
+#endif
 					packet_status.video_eof = true;
 				}
 				if (receive_frame_err == AVERROR(EINVAL)) {
 					Logger::Instance()->AppendDebugMethod(
 							"FFmpegReader::GetAVFrame (receive frame: AVERROR(EINVAL): invalid frame received, flushing buffers)", "send_packet_pts", send_packet_pts);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("invalid frame flush begin", this, pCodecCtx, nullptr);
+#endif
 					avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                    TraceVulkanDecoderCall("invalid frame flush complete", this, pCodecCtx, nullptr);
+#endif
 				}
 				if (receive_frame_err == AVERROR(EAGAIN)) {
 					Logger::Instance()->AppendDebugMethod(
@@ -1827,7 +1880,7 @@ bool FFmpegReader::GetAVFrame() {
 							"FFmpegReader::GetAVFrame (Failed to transfer data to output frame)",
 							"hw_de_on", hw_de_on,
 							"error", err);
-						note_hw_decode_failure(AVERROR_INVALIDDATA, "hwframe_transfer");
+						NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "hwframe_transfer");
 						break;
 					}
 					if ((err = av_frame_copy_props(next_frame, next_frame2)) < 0) {
@@ -1835,7 +1888,7 @@ bool FFmpegReader::GetAVFrame() {
 							"FFmpegReader::GetAVFrame (Failed to copy props to output frame)",
 							"hw_de_on", hw_de_on,
 							"error", err);
-						note_hw_decode_failure(AVERROR_INVALIDDATA, "hwframe_copy_props");
+						NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "hwframe_copy_props");
 						break;
 					}
 					if (next_frame->format == AV_PIX_FMT_NONE) {
@@ -1869,7 +1922,7 @@ bool FFmpegReader::GetAVFrame() {
 					"format", decoded_frame->format,
 					"width", decoded_frame->width,
 					"height", decoded_frame->height);
-				note_hw_decode_failure(AVERROR_INVALIDDATA, "decoded_frame_empty");
+				NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "decoded_frame_empty");
 				break;
 			}
 
@@ -2005,8 +2058,21 @@ bool FFmpegReader::ReopenWithoutHardwareDecode(int64_t requested_frame) {
 		"video_packets_decoded", packet_status.video_decoded,
 		"hw_decode_error_count", hw_decode_error_count);
 
-	force_sw_decode = true;
+	bool device_lost = false;
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+	device_lost = VulkanDeviceLost();
+#endif
+	const bool retry_hardware = ChooseHardwareDecodeRecovery(
+		hw_decode_hard_failure, hw_decode_retried, device_lost) == HardwareDecodeRecovery::RetryHardware;
+	if (retry_hardware)
+		hw_decode_retried = true;
+	else
+		force_sw_decode = true;
+	Logger::Instance()->Log(
+		std::string(retry_hardware ? "GPU decode retry with a new decoder: " : "GPU decode fallback to CPU for this file: ") + path,
+		Logger::LevelWarning);
 	hw_decode_failed = false;
+	hw_decode_hard_failure = false;
 	hw_decode_error_count = 0;
 
 	Close();
@@ -2758,8 +2824,15 @@ void FFmpegReader::Seek(int64_t requested_frame) {
 				avcodec_flush_buffers(aCodecCtx);
 
 			// Flush video buffer
-			if (info.has_video)
+			if (info.has_video) {
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("seek flush begin", this, pCodecCtx, nullptr, 0, requested_frame);
+#endif
 				avcodec_flush_buffers(pCodecCtx);
+#if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
+                TraceVulkanDecoderCall("seek flush complete", this, pCodecCtx, nullptr, 0, requested_frame);
+#endif
+            }
 
 			// Reset previous audio location to zero
 			previous_packet_location.frame = -1;
