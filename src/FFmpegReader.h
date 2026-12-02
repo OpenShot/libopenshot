@@ -247,6 +247,9 @@ namespace openshot {
 		/// Get an AVFrame (if any)
 		bool GetAVFrame();
 
+		/// Record a decode error from a hardware decoder, and whether it broke the decoder
+		void NoteHardwareDecodeFailure(int err, const char* stage);
+
 		/// Reopen the current reader after hardware decode fails: once more on the
 		/// GPU after a hard decoder error, otherwise with software decode. Only this
 		/// reader is affected; other files keep decoding on the GPU.

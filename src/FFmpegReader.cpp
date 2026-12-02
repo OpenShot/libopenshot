@@ -1676,39 +1676,39 @@ int FFmpegReader::GetNextPacket() {
 	return found_packet;
 }
 
+void FFmpegReader::NoteHardwareDecodeFailure(int err, const char* stage) {
+#if USE_HW_ACCEL
+	if (!hw_de_on || !hw_de_supported || force_sw_decode) {
+		return;
+	}
+	if (IsHardwareDecodeHardFailure(err)) {
+		// The decoder is broken from here on; reopen before sending it anything else.
+		Logger::Instance()->Log(
+			std::string("GPU decode failed during ") + stage + " [" + av_err2string(err) + "]; " + path,
+			Logger::LevelWarning);
+		hw_decode_failed = true;
+		hw_decode_hard_failure = true;
+		return;
+	}
+	if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {
+		hw_decode_error_count++;
+		Logger::Instance()->AppendDebugMethod(
+			std::string("FFmpegReader::GetAVFrame (hardware decode failure candidate during ") + stage + ")",
+			"error_count", hw_decode_error_count,
+			"error", err);
+		if (hw_decode_error_count >= 3) {
+			hw_decode_failed = true;
+		}
+	}
+#else
+	(void) err;
+	(void) stage;
+#endif
+}
+
 // Get an AVFrame (if any)
 bool FFmpegReader::GetAVFrame() {
 	int frameFinished = 0;
-	auto note_hw_decode_failure = [&](int err, const char* stage) {
-#if USE_HW_ACCEL
-		if (!hw_de_on || !hw_de_supported || force_sw_decode) {
-			return;
-		}
-		if (IsHardwareDecodeHardFailure(err)) {
-			// The decoder is broken from here on; reopen before sending it anything else.
-			Logger::Instance()->Log(
-				std::string("GPU decode failed during ") + stage + " [" + av_err2string(err) + "]; " + path,
-				Logger::LevelWarning);
-			hw_decode_failed = true;
-			hw_decode_hard_failure = true;
-			return;
-		}
-		if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {
-			hw_decode_error_count++;
-			Logger::Instance()->AppendDebugMethod(
-				std::string("FFmpegReader::GetAVFrame (hardware decode failure candidate during ") + stage + ")",
-				"error_count", hw_decode_error_count,
-				"error", err);
-			if (hw_decode_error_count >= 3) {
-				hw_decode_failed = true;
-			}
-		}
-#else
-		(void) err;
-		(void) stage;
-#endif
-	};
-
 	// Decode video frame
 	AVFrame *next_frame = AV_ALLOCATE_FRAME();
 
@@ -1746,7 +1746,7 @@ bool FFmpegReader::GetAVFrame() {
 	#endif // USE_HW_ACCEL
 		if (send_packet_err < 0 && send_packet_err != AVERROR_EOF) {
 			Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (send packet: Not sent [" + av_err2string(send_packet_err) + "])", "send_packet_err", send_packet_err, "send_packet_pts", send_packet_pts);
-			note_hw_decode_failure(send_packet_err, "send_packet");
+			NoteHardwareDecodeFailure(send_packet_err, "send_packet");
 			if (send_packet_err == AVERROR(EAGAIN)) {
 				hold_packet = true;
 				Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (send packet: AVERROR(EAGAIN): user must read output with avcodec_receive_frame()", "send_packet_pts", send_packet_pts);
@@ -1787,7 +1787,7 @@ bool FFmpegReader::GetAVFrame() {
 
 			if (receive_frame_err != 0) {
 				Logger::Instance()->AppendDebugMethod("FFmpegReader::GetAVFrame (receive frame: frame not ready yet from decoder [\" + av_err2string(receive_frame_err) + \"])", "receive_frame_err", receive_frame_err, "send_packet_pts", send_packet_pts);
-				note_hw_decode_failure(receive_frame_err, "receive_frame");
+				NoteHardwareDecodeFailure(receive_frame_err, "receive_frame");
 
 				if (receive_frame_err == AVERROR_EOF) {
 					Logger::Instance()->AppendDebugMethod(
@@ -1844,7 +1844,7 @@ bool FFmpegReader::GetAVFrame() {
 							"FFmpegReader::GetAVFrame (Failed to transfer data to output frame)",
 							"hw_de_on", hw_de_on,
 							"error", err);
-						note_hw_decode_failure(AVERROR_INVALIDDATA, "hwframe_transfer");
+						NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "hwframe_transfer");
 						break;
 					}
 					if ((err = av_frame_copy_props(next_frame, next_frame2)) < 0) {
@@ -1852,7 +1852,7 @@ bool FFmpegReader::GetAVFrame() {
 							"FFmpegReader::GetAVFrame (Failed to copy props to output frame)",
 							"hw_de_on", hw_de_on,
 							"error", err);
-						note_hw_decode_failure(AVERROR_INVALIDDATA, "hwframe_copy_props");
+						NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "hwframe_copy_props");
 						break;
 					}
 					if (next_frame->format == AV_PIX_FMT_NONE) {
@@ -1886,7 +1886,7 @@ bool FFmpegReader::GetAVFrame() {
 					"format", decoded_frame->format,
 					"width", decoded_frame->width,
 					"height", decoded_frame->height);
-				note_hw_decode_failure(AVERROR_INVALIDDATA, "decoded_frame_empty");
+				NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "decoded_frame_empty");
 				break;
 			}
 
