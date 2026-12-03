@@ -15,6 +15,8 @@
 #include <set>
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 // Windows CRT equivalents for these tests (all calls overwrite).
@@ -1039,9 +1041,105 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 	CHECK(unsupported.GetFrame(1) != nullptr);
 	PretendHardwareDecode(unsupported, false);
 	unsupported.Close();
+
+	// A decoder that reports it cannot decode at all (FFmpeg's hardware-only
+	// AV1 decoder when the GPU setup fails) goes to the CPU on the first error.
+	FFmpegReader unavailable(path.str());
+	unavailable.Open();
+	PretendHardwareDecode(unavailable, true);
+	unavailable.NoteHardwareDecodeFailure(AVERROR(ENOSYS), "test");
+	CHECK(unavailable.hw_decode_failed);
+	CHECK_FALSE(unavailable.hw_decode_hard_failure);
+	CHECK(unavailable.ReopenWithoutHardwareDecode(10));
+	CHECK(unavailable.force_sw_decode);
+	CHECK_FALSE(unavailable.hw_decode_retried);
+	CHECK(*unavailable.GetFrame(10)->GetImage() == expected);
+	PretendHardwareDecode(unavailable, false);
+	unavailable.Close();
 }
 
 #endif // USE_HW_ACCEL
+
+TEST_CASE( "H.264 streams with custom scaling matrices decode on the CPU on Intel GPUs", "[libopenshot][ffmpegreader][hardware]" )
+{
+	// Only an unsupported function counts as a decoder that cannot decode.
+	CHECK(IsHardwareDecodeUnavailable(AVERROR(ENOSYS)));
+	CHECK_FALSE(IsHardwareDecodeUnavailable(AVERROR_EXTERNAL));
+	CHECK_FALSE(IsHardwareDecodeUnavailable(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsHardwareDecodeUnavailable(AVERROR(EAGAIN)));
+
+	// High profile parameter sets, ending at the flag being tested.
+	const std::vector<uint8_t> sps_flat = {0x67, 100, 0, 31, 0xAC, 0x80};
+	const std::vector<uint8_t> sps_matrix = {0x67, 100, 0, 31, 0xAD, 0x80};
+	const std::vector<uint8_t> sps_main = {0x67, 77, 0, 31, 0xAD, 0x80};
+	const std::vector<uint8_t> pps_short = {0x68, 0xEE, 0x3C, 0x80};
+	const std::vector<uint8_t> pps_flat = {0x68, 0xEE, 0x3C, 0xA0};
+	const std::vector<uint8_t> pps_matrix = {0x68, 0xEE, 0x3C, 0xE0};
+
+	// MP4-style extradata: one SPS and one PPS, each with a 16-bit size.
+	const auto avcc = [](const std::vector<uint8_t>& sps, const std::vector<uint8_t>& pps) {
+		std::vector<uint8_t> data = {1, 100, 0, 31, 0xFF, 0xE1, 0, uint8_t(sps.size())};
+		data.insert(data.end(), sps.begin(), sps.end());
+		data.insert(data.end(), {1, 0, uint8_t(pps.size())});
+		data.insert(data.end(), pps.begin(), pps.end());
+		return data;
+	};
+	// Transport-stream-style extradata: start codes before each parameter set.
+	const auto annex_b = [](const std::vector<uint8_t>& sps, const std::vector<uint8_t>& pps) {
+		std::vector<uint8_t> data = {0, 0, 0, 1};
+		data.insert(data.end(), sps.begin(), sps.end());
+		data.insert(data.end(), {0, 0, 1});
+		data.insert(data.end(), pps.begin(), pps.end());
+		return data;
+	};
+	const auto custom = [](const std::vector<uint8_t>& data) {
+		return H264HasCustomScalingMatrix(data.data(), int(data.size()));
+	};
+	for (const auto& wrap : {std::function<std::vector<uint8_t>(const std::vector<uint8_t>&, const std::vector<uint8_t>&)>(avcc),
+	                         std::function<std::vector<uint8_t>(const std::vector<uint8_t>&, const std::vector<uint8_t>&)>(annex_b)}) {
+		CHECK_FALSE(custom(wrap(sps_flat, pps_short)));
+		CHECK_FALSE(custom(wrap(sps_flat, pps_flat)));
+		CHECK(custom(wrap(sps_matrix, pps_flat)));
+		CHECK(custom(wrap(sps_flat, pps_matrix)));
+		// Main profile has no scaling matrix field in its SPS.
+		CHECK_FALSE(custom(wrap(sps_main, pps_short)));
+	}
+
+	// Missing or cut-off data is never reported as a custom matrix.
+	CHECK_FALSE(H264HasCustomScalingMatrix(nullptr, 0));
+	auto truncated = avcc(sps_matrix, pps_flat);
+	for (size_t size = 0; size < 12; ++size)
+		CHECK_FALSE(H264HasCustomScalingMatrix(truncated.data(), int(size)));
+
+	// A real file with the usual flat matrix.
+	std::stringstream path;
+	path << TEST_MEDIA_PATH << "sintel_trailer-720p.mp4";
+	FFmpegReader r(path.str());
+	r.Open();
+	CHECK_FALSE(H264HasCustomScalingMatrix(
+		r.pStream->codecpar->extradata, r.pStream->codecpar->extradata_size));
+	r.Close();
+
+	// The rule applies to Intel only, and only while the workarounds are on.
+	CHECK(UseSoftwareForIntelH264("Intel", true, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("Intel", false, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("Intel", true, false));
+	CHECK_FALSE(UseSoftwareForIntelH264("AMD", true, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("NVIDIA", true, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("", true, true));
+
+	// The environment variable overrides the build default in both directions.
+	const char* previous = std::getenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS");
+	const std::string saved = previous ? previous : "";
+	setenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS", "0", 1);
+	CHECK_FALSE(IntelVulkanWorkaroundsEnabled());
+	setenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS", "1", 1);
+	CHECK(IntelVulkanWorkaroundsEnabled());
+	if (saved.empty())
+		unsetenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS");
+	else
+		setenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS", saved.c_str(), 1);
+}
 
 TEST_CASE( "HardwareDecodeSuccessful_IsFalse_WhenHardwareDecodeIsDisabled", "[libopenshot][ffmpegreader][hardware]" )
 {

@@ -192,6 +192,11 @@ target_include_directories(openshot SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/thirdp
 if(ENABLE_GPU_FRAME)
   target_compile_definitions(openshot PUBLIC OPENSHOT_ENABLE_GPU_FRAME=1)
 endif()
+if(ENABLE_INTEL_VULKAN_WORKAROUNDS)
+  target_compile_definitions(openshot PRIVATE OPENSHOT_INTEL_VULKAN_WORKAROUNDS_DEFAULT=1)
+else()
+  target_compile_definitions(openshot PRIVATE OPENSHOT_INTEL_VULKAN_WORKAROUNDS_DEFAULT=0)
+endif()
 
 target_sources(openshot PRIVATE
   ${OPENSHOT_SOURCES}
