@@ -487,9 +487,21 @@ void FFmpegReader::Open() {
 			// Get codec and codec context from stream
 			const AVCodec *pCodec = avcodec_find_decoder(codecId);
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
+			bool intel_av1_on_cpu = false;
+#ifndef __APPLE__
+			intel_av1_on_cpu = codecId == AV_CODEC_ID_AV1 && hw_de_on &&
+				UseSoftwareForIntelAv1(ActiveGpuDevice().vendor, IntelVulkanWorkaroundsEnabled());
+			if (intel_av1_on_cpu && !intel_workaround_logged) {
+				intel_workaround_logged = true;
+				Logger::Instance()->Log(
+					"Intel Vulkan workaround: AV1 decodes on the CPU "
+					"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
+					Logger::LevelInfo);
+			}
+#endif
 			// Full FFmpeg builds prefer libdav1d for AV1, but that decoder cannot
-			// produce Vulkan frames. Keep it as the default for software retries.
-			if (codecId == AV_CODEC_ID_AV1 && hw_de_on && VulkanAv1DecodeSupported()) {
+			// produce Vulkan frames. Keep it as the default for software decoding.
+			if (codecId == AV_CODEC_ID_AV1 && hw_de_on && !intel_av1_on_cpu && VulkanAv1DecodeSupported()) {
 				const AVCodec* native_av1 = avcodec_find_decoder_by_name("av1");
 				if (native_av1)
 					pCodec = native_av1;
@@ -521,12 +533,14 @@ void FFmpegReader::Open() {
 						}
 					}
 #ifndef __APPLE__
+					if (intel_av1_on_cpu)
+						hw_de_supported = 0;
 					if (hw_de_supported && codecId == AV_CODEC_ID_H264 &&
 						H264HasCustomScalingMatrix(pStream->codecpar->extradata, pStream->codecpar->extradata_size) &&
 						UseSoftwareForIntelH264(ActiveGpuDevice().vendor, true, IntelVulkanWorkaroundsEnabled())) {
 						hw_de_supported = 0;
-						if (!intel_h264_workaround_logged) {
-							intel_h264_workaround_logged = true;
+						if (!intel_workaround_logged) {
+							intel_workaround_logged = true;
 							Logger::Instance()->Log(
 								"Intel Vulkan workaround: H.264 with custom scaling matrices decodes on the CPU "
 								"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
@@ -1862,6 +1876,14 @@ void FFmpegReader::NoteHardwareDecodeFailure(int err, const char* stage) {
 			Logger::LevelWarning);
 		hw_decode_failed = true;
 		hw_decode_hard_failure = true;
+		return;
+	}
+	if (hw_decode_retried && IsDecodeError(err)) {
+		// The replacement decoder failed too, whatever the error: stop using the GPU.
+		Logger::Instance()->Log(
+			std::string("GPU decode failed again after a retry during ") + stage + " [" + av_err2string(err) + "]; " + path,
+			Logger::LevelWarning);
+		hw_decode_failed = true;
 		return;
 	}
 	if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {

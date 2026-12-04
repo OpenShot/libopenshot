@@ -1023,6 +1023,31 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 	PretendHardwareDecode(r, false);
 	r.Close();
 
+	// Before a retry, an error such as out of memory is not a decoder failure.
+	// After one it is: a lost GPU device fails every call on the replacement
+	// decoder that way, and the file must still reach the CPU.
+	FFmpegReader lost(path.str());
+	lost.Open();
+	PretendHardwareDecode(lost, true);
+	lost.NoteHardwareDecodeFailure(AVERROR(ENOMEM), "test");
+	CHECK_FALSE(lost.hw_decode_failed);
+	lost.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK(lost.ReopenWithoutHardwareDecode(10));
+	CHECK(lost.hw_decode_retried);
+	CHECK_FALSE(lost.force_sw_decode);
+	PretendHardwareDecode(lost, true);
+	lost.NoteHardwareDecodeFailure(AVERROR(EAGAIN), "test");
+	lost.NoteHardwareDecodeFailure(AVERROR_EOF, "test");
+	CHECK_FALSE(lost.hw_decode_failed);
+	lost.NoteHardwareDecodeFailure(AVERROR(ENOMEM), "test");
+	CHECK(lost.hw_decode_failed);
+	CHECK_FALSE(lost.hw_decode_hard_failure);
+	CHECK(lost.ReopenWithoutHardwareDecode(10));
+	CHECK(lost.force_sw_decode);
+	CHECK(*lost.GetFrame(10)->GetImage() == expected);
+	PretendHardwareDecode(lost, false);
+	lost.Close();
+
 	// A stream the GPU cannot start decoding (repeated invalid data before any
 	// frame) goes straight to the CPU without a GPU retry.
 	FFmpegReader unsupported(path.str());
@@ -1060,7 +1085,7 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 
 #endif // USE_HW_ACCEL
 
-TEST_CASE( "H.264 streams with custom scaling matrices decode on the CPU on Intel GPUs", "[libopenshot][ffmpegreader][hardware]" )
+TEST_CASE( "Streams Intel's Vulkan decoder gets wrong decode on the CPU on Intel GPUs", "[libopenshot][ffmpegreader][hardware]" )
 {
 	// Only an unsupported function counts as a decoder that cannot decode.
 	CHECK(IsHardwareDecodeUnavailable(AVERROR(ENOSYS)));
@@ -1127,6 +1152,21 @@ TEST_CASE( "H.264 streams with custom scaling matrices decode on the CPU on Inte
 	CHECK_FALSE(UseSoftwareForIntelH264("AMD", true, true));
 	CHECK_FALSE(UseSoftwareForIntelH264("NVIDIA", true, true));
 	CHECK_FALSE(UseSoftwareForIntelH264("", true, true));
+
+	// AV1 never uses Intel's Vulkan decoder while the workarounds are on.
+	CHECK(UseSoftwareForIntelAv1("Intel", true));
+	CHECK_FALSE(UseSoftwareForIntelAv1("Intel", false));
+	CHECK_FALSE(UseSoftwareForIntelAv1("AMD", true));
+	CHECK_FALSE(UseSoftwareForIntelAv1("NVIDIA", true));
+	CHECK_FALSE(UseSoftwareForIntelAv1("", true));
+
+	// Only real errors end a retried decoder, not requests for more input.
+	CHECK(IsDecodeError(AVERROR(ENOMEM)));
+	CHECK(IsDecodeError(AVERROR_EXTERNAL));
+	CHECK(IsDecodeError(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsDecodeError(AVERROR(EAGAIN)));
+	CHECK_FALSE(IsDecodeError(AVERROR_EOF));
+	CHECK_FALSE(IsDecodeError(0));
 
 	// The environment variable overrides the build default in both directions.
 	const char* previous = std::getenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS");

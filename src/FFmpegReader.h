@@ -116,6 +116,22 @@ namespace openshot {
 		return workarounds_enabled && custom_scaling_matrix && gpu_vendor == "Intel";
 	}
 
+	/// Intel's Vulkan AV1 decoder has not produced a correct picture on any
+	/// GPU tried: it refuses to start (Arc, Windows driver 32.0.101.9033) or
+	/// returns green frames and then loses the device (UHD Graphics). AV1
+	/// decodes on the CPU there.
+	inline bool UseSoftwareForIntelAv1(const std::string& gpu_vendor, bool workarounds_enabled) {
+		return workarounds_enabled && gpu_vendor == "Intel";
+	}
+
+	/// True for any decoder error other than "send more input" or end of file.
+	/// A reader that already used its GPU retry treats each of these as final:
+	/// a lost device fails every later call with errors such as ENOMEM, which
+	/// are not hard failures on their own.
+	inline bool IsDecodeError(int error) {
+		return error < 0 && error != AVERROR(EAGAIN) && error != AVERROR_EOF;
+	}
+
 	/// A hard failure gets one retry on the GPU per reader, because a fresh decoder
 	/// can clear it. Anything else, a second hard failure, or a lost GPU
 	/// device moves that one reader to the CPU.
@@ -236,7 +252,7 @@ namespace openshot {
 		bool hw_decode_failed = false;
 		bool hw_decode_hard_failure = false;	///< The pending failure came from the decoder itself (e.g. a driver error)
 		bool hw_decode_retried = false;		///< This reader already used its one GPU retry
-		bool intel_h264_workaround_logged = false;	///< The CPU decode reason was already logged for this reader
+		bool intel_workaround_logged = false;	///< The CPU decode reason was already logged for this reader
 		int hw_decode_error_count = 0;
 		bool hw_decode_succeeded = false;
 #if USE_HW_ACCEL
