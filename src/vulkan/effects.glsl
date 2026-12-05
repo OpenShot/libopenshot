@@ -19,6 +19,11 @@ float effect_atan2(float y,float x) {
     if(x<0.0)result=pi-result;
     return y<0.0?-result:result;
 }
+// Avoid native asin approximation errors crossing spherical sampling boundaries.
+float effect_asin(float x) {
+    x=clamp(x,-1.0,1.0);
+    return effect_atan2(x,sqrt(max(0.0,(1.0-x)*(1.0+x))));
+}
 const int WORK=512+16384;
 ivec4 bytes_at(ivec2 q) { return ivec4(round(texelFetch(plane_y,q,0)*255.0)); }
 uint pack_bytes(ivec4 c) { return uint(c.r)|(uint(c.g)<<8)|(uint(c.b)<<16)|(uint(c.a)<<24); }
@@ -489,8 +494,9 @@ void stabilize(ivec2 pixel) {
 vec2 spherical_uv(ivec2 pixel) {
     int model=int(value(15)),projection=int(value(16));precise vec3 ray;
     if(projection<=1) {
-        precise float x=(2.0*(float(pixel.x)+.5)/float(p.sizes.z)-1.0)*value(11);
-        precise float y=-(2.0*(float(pixel.y)+.5)/float(p.sizes.w)-1.0)*value(12);
+        // Preserve an exact centre ray at odd image sizes, especially at camera poles.
+        precise float x=((2.0*float(pixel.x)+1.0-float(p.sizes.z))/float(p.sizes.z))*value(11);
+        precise float y=-((2.0*float(pixel.y)+1.0-float(p.sizes.w))/float(p.sizes.w))*value(12);
         ray=vec3(value(9)*x+value(10)*y,-value(10)*x+value(9)*y,-1);
         ray/=sqrt(ray.x*ray.x+ray.y*ray.y+1.0);
     } else {
@@ -498,8 +504,8 @@ vec2 spherical_uv(ivec2 pixel) {
         precise float x=(float(pixel.x)+.5-float(p.sizes.z)*.5)/radius,y=-(float(pixel.y)+.5-float(p.sizes.w)*.5)/radius;
         precise vec2 q=vec2(value(9)*x+value(10)*y,-value(10)*x+value(9)*y);
         float r=length(q),tmax=value(14)*.5;if(r>1.0) return vec2(-1);
-        float theta=projection==3?2.0*asin(clamp(r*sin(tmax*.5),-1.0,1.0)):
-            projection==4?2.0*atan(r*tan(tmax*.5)):projection==5?asin(clamp(r*sin(tmax),-1.0,1.0)):r*tmax;
+        float theta=projection==3?2.0*effect_asin(clamp(r*sin(tmax*.5),-1.0,1.0)):
+            projection==4?2.0*atan(r*tan(tmax*.5)):projection==5?effect_asin(clamp(r*sin(tmax),-1.0,1.0)):r*tmax;
         float phi=r>0.0?effect_atan2(q.y,q.x):0.0;
         ray=vec3(sin(theta)*cos(phi),sin(theta)*sin(phi),-cos(theta));
     }
@@ -747,7 +753,7 @@ int blend_div255(int x) {x+=128;return (x+(x>>8))>>8;}
 int blend_channel(int d,int s,int da,int sa,int mode) {
     int temp=s*(255-da)+d*(255-sa);
     if(mode==13)return blend_div255(s*d+temp);
-    if(mode==14)return 255-(((255-s)*(255-d))>>8);
+    if(mode==14)return 255-blend_div255((255-s)*(255-d));
     if(mode==15)return blend_div255(2*d<da?2*s*d+temp:sa*da-2*(da-d)*(sa-s)+temp);
     if(mode==16)return blend_div255(min(s*da,d*sa)+temp);
     if(mode==17)return blend_div255(max(s*da,d*sa)+temp);
@@ -786,7 +792,7 @@ ivec4 composite_bytes(ivec4 s,ivec4 d,int mode) {
     if(mode==11)return byte_multiply(s,255-d.a)+byte_multiply(d,255-s.a);
     if(mode==12)return min(s+d,ivec4(255));
     return ivec4(blend_channel(d.r,s.r,d.a,s.a,mode),blend_channel(d.g,s.g,d.a,s.a,mode),
-        blend_channel(d.b,s.b,d.a,s.a,mode),255-(((255-s.a)*(255-d.a))>>8));
+        blend_channel(d.b,s.b,d.a,s.a,mode),255-blend_div255((255-s.a)*(255-d.a)));
 }
 void composite_frame(ivec2 pixel) {
     ivec4 d;

@@ -20,6 +20,9 @@ extern "C" {
 #include <libavutil/error.h>
 }
 #include "VulkanLoader.h"
+#ifndef __APPLE__
+#include "VulkanDecodeTrace.h"
+#endif
 namespace openshot {
 namespace {
 // A temporary instance for listing devices; FFmpeg keeps its own for rendering.
@@ -250,6 +253,10 @@ int CreateSharedVulkanDevice(AVBufferRef** output) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(PhysicalDevice(shared.device), &props);
         Logger::Instance()->Log(std::string("Vulkan device: ") + props.deviceName, Logger::LevelInfo);
+#ifndef __APPLE__
+        InstallVulkanDecodeHooks(static_cast<AVVulkanDeviceContext*>(
+            reinterpret_cast<AVHWDeviceContext*>(shared.device->data)->hwctx));
+#endif
     }
     *output = av_buffer_ref(shared.device);
     return *output ? 0 : AVERROR(ENOMEM);

@@ -15,6 +15,8 @@
 #include <set>
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 // Windows CRT equivalents for these tests (all calls overwrite).
@@ -936,6 +938,247 @@ TEST_CASE("Initial video gap preserves decoded pictures and survives seeking", "
 	CHECK(r.GetFrame(1)->CheckPixel(0, 0, 0, 0, 0, 255, 0));
 	r.Close();
 	normal.Close();
+}
+
+TEST_CASE( "Hardware decode failures recover one file at a time", "[libopenshot][ffmpegreader][hardware]" )
+{
+	// Only a broken decoder (a failed driver call) counts as a hard failure.
+	CHECK(IsHardwareDecodeHardFailure(AVERROR_EXTERNAL));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(0));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(EAGAIN)));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR_EOF));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(EINVAL)));
+	CHECK_FALSE(IsHardwareDecodeHardFailure(AVERROR(ENOMEM)));
+
+	// The first hard failure retries on the GPU; a repeat moves the file to the CPU.
+	CHECK(ChooseHardwareDecodeRecovery(true, false, false) == HardwareDecodeRecovery::RetryHardware);
+	CHECK(ChooseHardwareDecodeRecovery(true, true, false) == HardwareDecodeRecovery::UseSoftware);
+	// A lost GPU device and unsupported streams never retry on the GPU.
+	CHECK(ChooseHardwareDecodeRecovery(true, false, true) == HardwareDecodeRecovery::UseSoftware);
+	CHECK(ChooseHardwareDecodeRecovery(false, false, false) == HardwareDecodeRecovery::UseSoftware);
+}
+
+// Builds without GPU frames keep one hardware-decode switch for all readers,
+// which a Windows DLL does not export to the tests.
+#if USE_HW_ACCEL && (defined(OPENSHOT_ENABLE_GPU_FRAME) || !defined(_WIN32))
+#ifndef OPENSHOT_ENABLE_GPU_FRAME
+extern int hw_de_on;
+#endif
+
+// Stand in for a reader that is decoding on the GPU; no GPU is needed to
+// exercise the recovery itself.
+static void PretendHardwareDecode(FFmpegReader& reader, bool active)
+{
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+	reader.hw_de_on = active;
+#else
+	hw_de_on = active;
+#endif
+	reader.hw_de_supported = active;
+}
+
+TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes on the CPU", "[libopenshot][ffmpegreader][hardware]" )
+{
+	HardwareDecoderSettingsGuard guard;
+	Settings::Instance()->HARDWARE_DECODER = 0;
+
+	std::stringstream path;
+	path << TEST_MEDIA_PATH << "sintel_trailer-720p.mp4";
+	FFmpegReader r(path.str());
+	r.Open();
+	const auto expected = r.GetFrame(10)->GetImage()->copy();
+
+	// Errors that do not break the decoder leave the reader alone.
+	PretendHardwareDecode(r, true);
+	r.NoteHardwareDecodeFailure(AVERROR(EAGAIN), "test");
+	r.NoteHardwareDecodeFailure(AVERROR_EOF, "test");
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK_FALSE(r.ReopenWithoutHardwareDecode(10));
+
+	// The first broken decoder is replaced by a new one, still allowed on the GPU.
+	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK(r.hw_decode_failed);
+	CHECK(r.hw_decode_hard_failure);
+	CHECK(r.ReopenWithoutHardwareDecode(10));
+	CHECK(r.hw_decode_retried);
+	CHECK_FALSE(r.force_sw_decode);
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK_FALSE(r.hw_decode_hard_failure);
+	CHECK(*r.GetFrame(10)->GetImage() == expected);
+
+	// A second broken decoder moves this file to the CPU for good.
+	PretendHardwareDecode(r, true);
+	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK(r.ReopenWithoutHardwareDecode(10));
+	CHECK(r.force_sw_decode);
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK(*r.GetFrame(10)->GetImage() == expected);
+
+	// Once on the CPU, later errors are not treated as hardware failures.
+	PretendHardwareDecode(r, true);
+	r.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK_FALSE(r.hw_decode_failed);
+	CHECK_FALSE(r.ReopenWithoutHardwareDecode(10));
+	PretendHardwareDecode(r, false);
+	r.Close();
+
+	// Before a retry, an error such as out of memory is not a decoder failure.
+	// After one it is: a lost GPU device fails every call on the replacement
+	// decoder that way, and the file must still reach the CPU.
+	FFmpegReader lost(path.str());
+	lost.Open();
+	PretendHardwareDecode(lost, true);
+	lost.NoteHardwareDecodeFailure(AVERROR(ENOMEM), "test");
+	CHECK_FALSE(lost.hw_decode_failed);
+	lost.NoteHardwareDecodeFailure(AVERROR_EXTERNAL, "test");
+	CHECK(lost.ReopenWithoutHardwareDecode(10));
+	CHECK(lost.hw_decode_retried);
+	CHECK_FALSE(lost.force_sw_decode);
+	PretendHardwareDecode(lost, true);
+	lost.NoteHardwareDecodeFailure(AVERROR(EAGAIN), "test");
+	lost.NoteHardwareDecodeFailure(AVERROR_EOF, "test");
+	CHECK_FALSE(lost.hw_decode_failed);
+	lost.NoteHardwareDecodeFailure(AVERROR(ENOMEM), "test");
+	CHECK(lost.hw_decode_failed);
+	CHECK_FALSE(lost.hw_decode_hard_failure);
+	CHECK(lost.ReopenWithoutHardwareDecode(10));
+	CHECK(lost.force_sw_decode);
+	CHECK(*lost.GetFrame(10)->GetImage() == expected);
+	PretendHardwareDecode(lost, false);
+	lost.Close();
+
+	// A stream the GPU cannot start decoding (repeated invalid data before any
+	// frame) goes straight to the CPU without a GPU retry.
+	FFmpegReader unsupported(path.str());
+	unsupported.Open();
+	PretendHardwareDecode(unsupported, true);
+	unsupported.packet_status.video_decoded = 0;
+	for (int attempt = 0; attempt < 2; ++attempt)
+		unsupported.NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "test");
+	CHECK_FALSE(unsupported.hw_decode_failed);
+	unsupported.NoteHardwareDecodeFailure(AVERROR_INVALIDDATA, "test");
+	CHECK(unsupported.hw_decode_failed);
+	CHECK_FALSE(unsupported.hw_decode_hard_failure);
+	CHECK(unsupported.ReopenWithoutHardwareDecode(1));
+	CHECK(unsupported.force_sw_decode);
+	CHECK_FALSE(unsupported.hw_decode_retried);
+	CHECK(unsupported.GetFrame(1) != nullptr);
+	PretendHardwareDecode(unsupported, false);
+	unsupported.Close();
+
+	// A decoder that reports it cannot decode at all (FFmpeg's hardware-only
+	// AV1 decoder when the GPU setup fails) goes to the CPU on the first error.
+	FFmpegReader unavailable(path.str());
+	unavailable.Open();
+	PretendHardwareDecode(unavailable, true);
+	unavailable.NoteHardwareDecodeFailure(AVERROR(ENOSYS), "test");
+	CHECK(unavailable.hw_decode_failed);
+	CHECK_FALSE(unavailable.hw_decode_hard_failure);
+	CHECK(unavailable.ReopenWithoutHardwareDecode(10));
+	CHECK(unavailable.force_sw_decode);
+	CHECK_FALSE(unavailable.hw_decode_retried);
+	CHECK(*unavailable.GetFrame(10)->GetImage() == expected);
+	PretendHardwareDecode(unavailable, false);
+	unavailable.Close();
+}
+
+#endif // USE_HW_ACCEL
+
+TEST_CASE( "Streams Intel's Vulkan decoder gets wrong decode on the CPU on Intel GPUs", "[libopenshot][ffmpegreader][hardware]" )
+{
+	// Only an unsupported function counts as a decoder that cannot decode.
+	CHECK(IsHardwareDecodeUnavailable(AVERROR(ENOSYS)));
+	CHECK_FALSE(IsHardwareDecodeUnavailable(AVERROR_EXTERNAL));
+	CHECK_FALSE(IsHardwareDecodeUnavailable(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsHardwareDecodeUnavailable(AVERROR(EAGAIN)));
+
+	// High profile parameter sets, ending at the flag being tested.
+	const std::vector<uint8_t> sps_flat = {0x67, 100, 0, 31, 0xAC, 0x80};
+	const std::vector<uint8_t> sps_matrix = {0x67, 100, 0, 31, 0xAD, 0x80};
+	const std::vector<uint8_t> sps_main = {0x67, 77, 0, 31, 0xAD, 0x80};
+	const std::vector<uint8_t> pps_short = {0x68, 0xEE, 0x3C, 0x80};
+	const std::vector<uint8_t> pps_flat = {0x68, 0xEE, 0x3C, 0xA0};
+	const std::vector<uint8_t> pps_matrix = {0x68, 0xEE, 0x3C, 0xE0};
+
+	// MP4-style extradata: one SPS and one PPS, each with a 16-bit size.
+	const auto avcc = [](const std::vector<uint8_t>& sps, const std::vector<uint8_t>& pps) {
+		std::vector<uint8_t> data = {1, 100, 0, 31, 0xFF, 0xE1, 0, uint8_t(sps.size())};
+		data.insert(data.end(), sps.begin(), sps.end());
+		data.insert(data.end(), {1, 0, uint8_t(pps.size())});
+		data.insert(data.end(), pps.begin(), pps.end());
+		return data;
+	};
+	// Transport-stream-style extradata: start codes before each parameter set.
+	const auto annex_b = [](const std::vector<uint8_t>& sps, const std::vector<uint8_t>& pps) {
+		std::vector<uint8_t> data = {0, 0, 0, 1};
+		data.insert(data.end(), sps.begin(), sps.end());
+		data.insert(data.end(), {0, 0, 1});
+		data.insert(data.end(), pps.begin(), pps.end());
+		return data;
+	};
+	const auto custom = [](const std::vector<uint8_t>& data) {
+		return H264HasCustomScalingMatrix(data.data(), int(data.size()));
+	};
+	for (const auto& wrap : {std::function<std::vector<uint8_t>(const std::vector<uint8_t>&, const std::vector<uint8_t>&)>(avcc),
+	                         std::function<std::vector<uint8_t>(const std::vector<uint8_t>&, const std::vector<uint8_t>&)>(annex_b)}) {
+		CHECK_FALSE(custom(wrap(sps_flat, pps_short)));
+		CHECK_FALSE(custom(wrap(sps_flat, pps_flat)));
+		CHECK(custom(wrap(sps_matrix, pps_flat)));
+		CHECK(custom(wrap(sps_flat, pps_matrix)));
+		// Main profile has no scaling matrix field in its SPS.
+		CHECK_FALSE(custom(wrap(sps_main, pps_short)));
+	}
+
+	// Missing or cut-off data is never reported as a custom matrix.
+	CHECK_FALSE(H264HasCustomScalingMatrix(nullptr, 0));
+	auto truncated = avcc(sps_matrix, pps_flat);
+	for (size_t size = 0; size < 12; ++size)
+		CHECK_FALSE(H264HasCustomScalingMatrix(truncated.data(), int(size)));
+
+	// A real file with the usual flat matrix.
+	std::stringstream path;
+	path << TEST_MEDIA_PATH << "sintel_trailer-720p.mp4";
+	FFmpegReader r(path.str());
+	r.Open();
+	CHECK_FALSE(H264HasCustomScalingMatrix(
+		r.pStream->codecpar->extradata, r.pStream->codecpar->extradata_size));
+	r.Close();
+
+	// The rule applies to Intel only, and only while the workarounds are on.
+	CHECK(UseSoftwareForIntelH264("Intel", true, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("Intel", false, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("Intel", true, false));
+	CHECK_FALSE(UseSoftwareForIntelH264("AMD", true, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("NVIDIA", true, true));
+	CHECK_FALSE(UseSoftwareForIntelH264("", true, true));
+
+	// AV1 never uses Intel's Vulkan decoder while the workarounds are on.
+	CHECK(UseSoftwareForIntelAv1("Intel", true));
+	CHECK_FALSE(UseSoftwareForIntelAv1("Intel", false));
+	CHECK_FALSE(UseSoftwareForIntelAv1("AMD", true));
+	CHECK_FALSE(UseSoftwareForIntelAv1("NVIDIA", true));
+	CHECK_FALSE(UseSoftwareForIntelAv1("", true));
+
+	// Only real errors end a retried decoder, not requests for more input.
+	CHECK(IsDecodeError(AVERROR(ENOMEM)));
+	CHECK(IsDecodeError(AVERROR_EXTERNAL));
+	CHECK(IsDecodeError(AVERROR_INVALIDDATA));
+	CHECK_FALSE(IsDecodeError(AVERROR(EAGAIN)));
+	CHECK_FALSE(IsDecodeError(AVERROR_EOF));
+	CHECK_FALSE(IsDecodeError(0));
+
+	// The environment variable overrides the build default in both directions.
+	const char* previous = std::getenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS");
+	const std::string saved = previous ? previous : "";
+	setenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS", "0", 1);
+	CHECK_FALSE(IntelVulkanWorkaroundsEnabled());
+	setenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS", "1", 1);
+	CHECK(IntelVulkanWorkaroundsEnabled());
+	if (saved.empty())
+		unsetenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS");
+	else
+		setenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS", saved.c_str(), 1);
 }
 
 TEST_CASE( "HardwareDecodeSuccessful_IsFalse_WhenHardwareDecodeIsDisabled", "[libopenshot][ffmpegreader][hardware]" )

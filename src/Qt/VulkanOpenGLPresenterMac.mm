@@ -71,6 +71,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
     std::shared_ptr<Frame> frame;
     std::shared_ptr<const VulkanFrameImage> display_surface;
     bool fallback_delivered = false;
+    uint64_t frame_generation = 0;
     uint64_t native_draws = 0, fallback_frames = 0;
     std::string last_failure;
     bool unavailable(const std::string& reason) { last_failure = reason; return false; }
@@ -86,7 +87,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             if (VulkanDeviceLost() && frame->GetDeferredImage()) return;
             try {
                 const QImage image = *frame->GetImage();
-                QMetaObject::invokeMethod(widget, "present", Qt::QueuedConnection, Q_ARG(QImage, image));
+                const auto generation = frame_generation;
+                QMetaObject::invokeMethod(this, [this, generation, image]() {
+                    if (generation != frame_generation || !widget) return;
+                    QMetaObject::invokeMethod(widget, "present", Qt::DirectConnection, Q_ARG(QImage, image));
+                }, Qt::QueuedConnection);
             } catch (const std::exception& error) {
                 last_failure = std::string("GPU preview fallback could not read the frame: ") + error.what();
                 Logger::Instance()->Log(last_failure, Logger::LevelWarning);
@@ -94,6 +99,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         }
     }
     void PresentFrame(const std::shared_ptr<Frame>& value) override {
+        ++frame_generation;
         frame = value; display_surface.reset(); fallback_delivered = false;
         if (frame && !frame->GetDeferredImage()) {
             last_failure = "Frame is CPU-backed (decode, rendering, or an effect required CPU pixels)";
@@ -107,6 +113,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         }
     }
     bool draw(int x, int y, int width, int height) {
+        if (qEnvironmentVariable("OPENSHOT_PRESENTATION_BACKEND") == "cpu")
+            return unavailable("OPENSHOT_PRESENTATION_BACKEND=cpu (Vulkan processing remains enabled)");
         auto* context = QOpenGLContext::currentContext();
         auto cgl = CGLGetCurrentContext();
         if (!context || !cgl) return unavailable("No current Qt/CGL OpenGL context");
@@ -197,13 +205,15 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
 VulkanOpenGLPresenter::VulkanOpenGLPresenter(uintptr_t widget) : impl(new Impl(reinterpret_cast<QWidget*>(widget))) {}
 VulkanOpenGLPresenter::~VulkanOpenGLPresenter() = default;
 bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
+    if (width <= 0 || height <= 0)
+        return impl->unavailable("Preview has no drawable area during a dock layout change");
     try { if (impl->draw(x,y,width,height)) { impl->last_failure.clear(); ++impl->native_draws; return true; } }
     catch (const std::exception& error) { impl->last_failure = error.what(); qWarning() << "Mac Vulkan presentation fallback:" << error.what(); }
     impl->fallback(); return false;
 }
 int VulkanOpenGLPresenter::Width() const { return impl->frame ? impl->frame->GetWidth() : 0; }
 int VulkanOpenGLPresenter::Height() const { return impl->frame ? impl->frame->GetHeight() : 0; }
-void VulkanOpenGLPresenter::Clear() { impl->frame.reset(); impl->display_surface.reset(); }
+void VulkanOpenGLPresenter::Clear() { ++impl->frame_generation; impl->frame.reset(); impl->display_surface.reset(); }
 uint64_t VulkanOpenGLPresenter::NativeDraws() const { return impl->native_draws; }
 uint64_t VulkanOpenGLPresenter::FallbackFrames() const { return impl->fallback_frames; }
 std::string VulkanOpenGLPresenter::FallbackReason() const { return impl->last_failure; }
