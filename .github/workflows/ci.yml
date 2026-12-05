@@ -165,7 +165,7 @@ jobs:
       - uses: codecov/codecov-action@v7.1.1
         if: ${{ steps.coverage.outputs.value }}
         with:
-          file: build/coverage.info
+          files: build/coverage.info
 
   windows-arm64:
     name: Windows ARM64 build and tests
