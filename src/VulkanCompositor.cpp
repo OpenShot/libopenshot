@@ -1085,7 +1085,7 @@ std::shared_ptr<const FrameImage> PaintVulkanCommands(std::shared_ptr<const Fram
 std::shared_ptr<const FrameImage> PaintVulkanPath(std::shared_ptr<const FrameImage> source,const QPainterPath& path,const QColor& color,double flatness) {
     if(path.isEmpty() || color.alpha()==0) return source;
     const QRect clip(0,0,source->GetWidth(),source->GetHeight());
-    if(!path.controlPointRect().toRect().intersects(clip)) return source;
+    if(!path.controlPointRect().toAlignedRect().intersects(clip)) return source;
     const auto edges=VulkanPathEdges(path,source->GetWidth(),source->GetHeight(),flatness);
     const auto bounds=path.boundingRect().adjusted(-1,-1,1,1);
     EffectParameters effect{57,{float(color.red()),float(color.green()),float(color.blue()),float(color.alpha()),
