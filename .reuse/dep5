@@ -38,3 +38,7 @@ License: MIT
 Files: thirdparty/signalsmith/README.md
 Copyright: 2026 OpenShot Studios, LLC
 License: LGPL-3.0-or-later
+
+Files: bindings/node/package.json bindings/node/package-lock.json bindings/node/tsconfig.json
+Copyright: OpenShot Studios, LLC
+License: LGPL-3.0-or-later
