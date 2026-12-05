@@ -853,6 +853,26 @@ TEST_CASE("Saved GPU preferences reach the native runtime environment", "[vulkan
 }
 
 namespace {
+// Probe Qt's behavior instead of guessing which versions contain backported fixes.
+bool QtUsesLegacyBlendRounding() {
+    static const bool legacy=[] {
+        QImage image(1,1,QImage::Format_RGBA8888_Premultiplied);image.fill(Qt::transparent);
+        QImage source=image.copy();QPainter painter(&image);
+        painter.setCompositionMode(QPainter::CompositionMode_Screen);painter.drawImage(0,0,source);painter.end();
+        return qAlpha(image.pixel(0,0))!=0;
+    }();
+    return legacy;
+}
+bool QtDropsSubpixelPaths() {
+    static const bool drops=[] {
+        QImage image(1,1,QImage::Format_RGBA8888_Premultiplied);image.fill(Qt::transparent);
+        QPainter painter(&image);painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);painter.setBrush(Qt::white);
+        painter.drawRoundedRect(QRectF(.055,.155,.43,.47),3,3);painter.end();
+        return qAlpha(image.pixel(0,0))==0;
+    }();
+    return drops;
+}
 void ProcessCpuEffect(openshot::EffectBase& effect, std::shared_ptr<openshot::Frame> frame, int number) {
     struct Restore {
         std::string backend, device;
@@ -2638,7 +2658,7 @@ TEST_CASE("Vulkan tracker preserves animated CPU boxes and styles", "[vulkan][ha
             effect.trackedData->stroke_alpha=openshot::Keyframe(alpha);effect.trackedData->background_alpha=openshot::Keyframe(alpha);
             for(int n:{1,4,9,19}) {
                 INFO("size="<<size.width()<<"x"<<size.height()<<" corner="<<corner<<" stroke="<<width<<" alpha="<<alpha<<" frame="<<n);
-                CheckVulkanEffect(effect,pixels,source,n,3,true);
+                CheckVulkanEffect(effect,pixels,source,n,QtDropsSubpixelPaths() && size==QSize(1,1) && corner>0?37:3,true);
             }
         }
     }
@@ -2704,7 +2724,7 @@ TEST_CASE("Vulkan tracker preserves independent tiny fill and stroke coverage", 
         for(int layer:{0,1}) for(double width:{0.,7.2}) for(double corner:{0.,12.}) {
             effect.trackedData->stroke_alpha=openshot::Keyframe(layer==0?0:1);effect.trackedData->background_alpha=openshot::Keyframe(layer==0?1:0);
             effect.trackedData->stroke_width=openshot::Keyframe(width);effect.trackedData->background_corner=openshot::Keyframe(corner);
-            for(int n:{1,4,9}) { INFO("size="<<size.width()<<" layer="<<layer<<" width="<<width<<" corner="<<corner<<" frame="<<n);CheckVulkanEffect(effect,pixels,source,n,3,true); }
+            for(int n:{1,4,9}) { INFO("size="<<size.width()<<" layer="<<layer<<" width="<<width<<" corner="<<corner<<" frame="<<n);CheckVulkanEffect(effect,pixels,source,n,QtDropsSubpixelPaths() && size==QSize(1,1) && corner>0?37:3,true); }
         }
     }
 }
@@ -2967,7 +2987,7 @@ TEST_CASE("Vulkan clip composition matches every Qt blend mode", "[vulkan][hardw
             auto after=openshot::stringToJson(openshot::GpuMetricsSnapshot());CHECK(after["uploads"]==before["uploads"]);CHECK(after["readbacks"]==before["readbacks"]);
             auto actual=result->Materialize();int error=0;
             for(int y=0;y<size.height();++y)for(int x=0;x<size.width()*4;++x)error=std::max(error,std::abs(int(actual.constScanLine(y)[x])-int(expected.constScanLine(y)[x])));
-            INFO("size="<<size.width()<<"x"<<size.height()<<" mode="<<mode<<" error="<<error);CHECK(error<=1);
+            INFO("size="<<size.width()<<"x"<<size.height()<<" mode="<<mode<<" error="<<error);CHECK(error<=(QtUsesLegacyBlendRounding() && mode==openshot::COMPOSITE_SCREEN?2:1));
         }
     }
 }
@@ -2994,7 +3014,7 @@ struct MappingBackend {
     explicit MappingBackend(bool gpu){openshot::ConfigureGpuEnvironment(gpu?"vulkan":"cpu",device);}
     ~MappingBackend(){openshot::ConfigureGpuEnvironment(backend,device);}
 };
-void CheckClipPixels(const QImage& expected,const QImage& actual,int tolerance=3,int allowed_edge_pixels=0) {
+void CheckClipPixels(const QImage& expected,const QImage& actual,int tolerance=3,int allowed_edge_pixels=0,double mean_tolerance=.25) {
     REQUIRE(actual.size()==expected.size());int error=0,interior_error=0,edge_pixels=0,ex=0,ey=0;double sum=0;
     for(int y=0;y<actual.height();++y)for(int x=0;x<actual.width();++x) {
         int pixel_error=0;
@@ -3012,7 +3032,7 @@ void CheckClipPixels(const QImage& expected,const QImage& actual,int tolerance=3
     CHECK(interior_error<=tolerance);
     CHECK(edge_pixels<=allowed_edge_pixels);
     CHECK(error<=(allowed_edge_pixels?35:tolerance));
-    CHECK(sum/(actual.width()*actual.height()*4)<=.25);
+    CHECK(sum/(actual.width()*actual.height()*4)<=mean_tolerance);
 }
 }
 TEST_CASE("Vulkan FrameMapper preserves field weaving rate changes and audio", "[vulkan][hardware][clip-mapper]") {
@@ -3051,7 +3071,14 @@ TEST_CASE("Vulkan clip modes preserve transformed CPU composition", "[vulkan][ha
             {openshot::gpu_metrics::Scope scope(false);result=clip.GetFrame(background,4);}
             if(gpu){REQUIRE(result->GetDeferredImage());auto after=openshot::stringToJson(openshot::GpuMetricsSnapshot());CHECK(after["uploads"]==before["uploads"]);CHECK(after["readbacks"]==before["readbacks"]);}
             auto actual=result->GetImage()->convertToFormat(QImage::Format_RGBA8888_Premultiplied);
-            if(!gpu)expected=actual;else{INFO("mode="<<mode<<" transform="<<transform);CheckClipPixels(expected,actual);}
+            if(!gpu)expected=actual;else {
+                INFO("mode="<<mode<<" transform="<<transform);
+                // Old Qt adds alpha rounding on each advanced-blend pass; Screen also rounds RGB.
+                const bool legacy=QtUsesLegacyBlendRounding() && mode>=openshot::COMPOSITE_MULTIPLY;
+                const int tolerance=legacy && mode==openshot::COMPOSITE_COLOR_DODGE?9:3;
+                const double mean_tolerance=legacy?(mode==openshot::COMPOSITE_SCREEN?1.5:.4):.25;
+                CheckClipPixels(expected,actual,tolerance,0,mean_tolerance);
+            }
             clip.Close();
         }
     }
