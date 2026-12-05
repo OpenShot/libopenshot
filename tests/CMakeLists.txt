@@ -228,6 +228,9 @@ foreach(tname ${OPENSHOT_TESTS})
     list(APPEND test_properties
       ENVIRONMENT "QT_QPA_PLATFORM=minimal"
     )
+  elseif(tname STREQUAL "ImageWriter")
+    # Fixed GIF palette expectations test writing, independently of GPU decoding.
+    list(APPEND test_properties ENVIRONMENT "OPENSHOT_RENDER_BACKEND=cpu")
   endif()
 
   if(tname STREQUAL "LiveScale")
