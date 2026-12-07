@@ -60,6 +60,9 @@ function parseTagAttrs(s) {
     return out;
 }
 
+/** Elements that only group the attributes, bases or parameters of their parent */
+const LIST_TAGS = new Set(["attributelist", "baselist", "parmlist"]);
+
 /** @param {string} xml @returns {XNode} */
 function parseXml(xml) {
     /** @type {XNode} */
@@ -68,15 +71,7 @@ function parseXml(xml) {
     const stack = [root];
     const re = /<(\/?)([A-Za-z_][\w]*)((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/g;
     /** owner of attributes: nearest element that isn't a structural list */
-    const owner = () => {
-        for (let i = stack.length - 1; i >= 0; i--) {
-            const t = stack[i].tag;
-            if (t !== "attributelist" && t !== "baselist" && t !== "parmlist") {
-                return stack[i];
-            }
-        }
-        return root;
-    };
+    const owner = () => stack.findLast((n) => !LIST_TAGS.has(n.tag)) ?? root;
     for (const m of xml.matchAll(re)) {
         const [, closing, tag, rawAttrs, selfClosing] = m;
         if (closing) {
@@ -132,23 +127,34 @@ function parseXml(xml) {
  * SWIG type strings, e.g. "r.q(const).std::vector<(p.openshot::Clip)>"
  * ---------------------------------------------------------------------- */
 
+/** Change in nesting depth at each bracket */
+const BRACKETS = new Map([["(", 1], ["<", 1], [")", -1], [">", -1]]);
+
+/** Split on a separator, ignoring separators nested inside brackets.
+ * @param {string} text @param {string} separator */
+function splitTopLevel(text, separator) {
+    /** @type {string[]} */
+    const parts = [];
+    let depth = 0;
+    let part = "";
+    for (const c of text) {
+        depth += BRACKETS.get(c) ?? 0;
+        if (c === separator && depth === 0) {
+            parts.push(part);
+            part = "";
+        } else {
+            part += c;
+        }
+    }
+    parts.push(part);
+    return parts;
+}
+
 /** Split a SWIG type string into prefix elements and a base type.
  * @param {string} t @returns {{prefix: string[], base: string}} */
 function splitType(t) {
-    const prefix = [];
-    let depth = 0, start = 0;
-    for (let i = 0; i < t.length; i++) {
-        const c = t[i];
-        if (c === "(" || c === "<") {
-            depth++;
-        } else if (c === ")" || c === ">") {
-            depth--;
-        } else if (c === "." && depth === 0) {
-            prefix.push(t.slice(start, i));
-            start = i + 1;
-        }
-    }
-    return { prefix, base: t.slice(start) };
+    const parts = splitTopLevel(t, ".");
+    return { prefix: parts.slice(0, -1), base: parts.slice(-1).join() };
 }
 
 /** Parse "name<(a,b)>" into name and template argument type strings.
@@ -158,21 +164,7 @@ function splitTemplate(base) {
     if (i < 0 || !base.endsWith(")>")) {
         return { name: base.trim(), args: /** @type {string[]} */ ([]) };
     }
-    const inner = base.slice(i + 2, -2);
-    const args = [];
-    let depth = 0, start = 0;
-    for (let j = 0; j < inner.length; j++) {
-        const c = inner[j];
-        if (c === "(" || c === "<") {
-            depth++;
-        } else if (c === ")" || c === ">") {
-            depth--;
-        } else if (c === "," && depth === 0) {
-            args.push(inner.slice(start, j));
-            start = j + 1;
-        }
-    }
-    args.push(inner.slice(start));
+    const args = splitTopLevel(base.slice(i + 2, -2), ",");
     return { name: base.slice(0, i).trim(), args: args.map((a) => a.trim()) };
 }
 
@@ -532,14 +524,7 @@ const RESERVED = new Set([
 function paramList(parms) {
     const visible = parms.filter((p) => p.type !== "v(...)" && p.type !== "void");
     // compactdefaultargs: a parameter is optional when it and all following ones have defaults
-    let firstOptional = visible.length;
-    for (let i = visible.length - 1; i >= 0; i--) {
-        if (visible[i].value !== undefined) {
-            firstOptional = i;
-        } else {
-            break;
-        }
-    }
+    const firstOptional = visible.findLastIndex((p) => p.value === undefined) + 1;
     const used = new Set();
     return visible.map((p, i) => {
         let name = (p.name ?? "").replace(/\W/g, "_") || `arg${i}`;
@@ -626,18 +611,8 @@ emit("    toString(): string;");
 emit("}");
 emit("");
 
-/** Arity range of a parameter list. @param {Record<string,string>[]} parms */
-function arity(parms) {
-    const visible = parms.filter((p) => p.type !== "v(...)" && p.type !== "void");
-    let min = visible.length;
-    for (let i = visible.length - 1; i >= 0 && visible[i].value !== undefined; i--) {
-        min = i;
-    }
-    return { min, max: visible.length };
-}
-
 /**
- * @typedef {{sig: string, key: string, min: number, max: number, hiddenFrom?: string}} Overload
+ * @typedef {{sig: string, key: string, hiddenFrom?: string}} Overload
  * @typedef {{js: string, cls: XNode, base?: XNode, inst: string[], stat: string[], ctors: string[],
  *            methods: Map<string, Overload[]>, effective?: Map<string, {owner: string, overloads: Overload[]}>}} ClassInfo
  */
@@ -673,7 +648,7 @@ for (const cls of [...classesByJs.values()].sort((a, b) => a.attrs.sym_name.loca
                 const list = /** @type {Overload[]} */ (info.methods.get(name));
                 const key = m.parms.filter((p) => p.type !== "void").map((p) => tsType(p.type, "in")).join(",");
                 if (!list.some((o) => o.key === key)) {
-                    list.push({ sig, key, ...arity(m.parms) });
+                    list.push({ sig, key });
                 }
             }
         }
