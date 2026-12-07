@@ -5,13 +5,13 @@
  * Tests for the Node.js / TypeScript bindings (run by `ctest -L Node`).
  * Compiling this file also type-checks the generated declarations.
  */
-import { test } from 'node:test';
-import * as assert from 'node:assert/strict';
-import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
+import { test } from "node:test";
+import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
-import * as openshot from '../src';
+import * as openshot from "../src";
 import {
     CacheMemory,
     Clip,
@@ -26,10 +26,10 @@ import {
     PointsVector,
     Profile,
     Timeline,
-} from '../src';
+} from "../src";
 
 const mediaDir = process.env.OPENSHOT_TEST_MEDIA_DIR
-    ?? path.resolve(__dirname, '..', '..', '..', '..', '..', 'examples');
+    ?? path.resolve(__dirname, "..", "..", "..", "..", "..", "examples");
 
 // Format of the test readers, timelines and videos
 const WIDTH = 320;
@@ -44,13 +44,13 @@ const dummyReader = (seconds: number): DummyReader =>
 const newTimeline = (): Timeline =>
     new Timeline(WIDTH, HEIGHT, new Fraction(FPS, 1), SAMPLE_RATE, 2, openshot.LAYOUT_STEREO);
 
-test('version and constants', () => {
+test("version and constants", () => {
     assert.match(openshot.OPENSHOT_VERSION_FULL, /^\d+\.\d+\.\d+/);
     assert.equal(new openshot.OpenShotVersion().toString(), openshot.OPENSHOT_VERSION_FULL);
-    assert.equal(typeof openshot.LAYOUT_STEREO, 'number');
+    assert.equal(typeof openshot.LAYOUT_STEREO, "number");
 });
 
-test('every generated export exists in the native addon', () => {
+test("every generated export exists in the native addon", () => {
     const missing = Object.entries(openshot)
         .filter(([, value]) => value === undefined)
         .map(([name]) => name);
@@ -61,20 +61,20 @@ test('every generated export exists in the native addon', () => {
     assert.deepEqual(untyped, []);
 });
 
-test('Fraction behaves like a number', () => {
+test("Fraction behaves like a number", () => {
     const num = 30000;
     const den = 1001;
     const tolerance = 0.001;
     const fps = new Fraction(num, den);
     assert.equal(fps.num, num);
     assert.equal(fps.den, den);
-    assert.equal(fps.toString(), '30000:1001');
+    assert.equal(fps.toString(), "30000:1001");
     assert.ok(Math.abs(+fps - num / den) < tolerance);
     assert.ok(Math.abs(fps.valueOf() * 2 - 2 * num / den) < tolerance);
     assert.deepEqual(fps.GetMap(), { num, den });
     assert.equal(JSON.stringify(fps), '{"den":1001,"num":30000}');
-    assert.equal(fps.multiply(new Fraction(2, 1)).toString(), '60000:1001');
-    assert.equal(fps.divide(new Fraction(1, 2)).toString(), '60000:1001');
+    assert.equal(fps.multiply(new Fraction(2, 1)).toString(), "60000:1001");
+    assert.equal(fps.divide(new Fraction(1, 2)).toString(), "60000:1001");
     // std::pair / std::vector / std::map constructor overloads
     assert.equal(new Fraction([FPS, 1]).ToInt(), FPS);
     assert.equal(new Fraction({ num: FPS, den: 1 }).ToInt(), FPS);
@@ -86,7 +86,7 @@ test('Fraction behaves like a number', () => {
     assert.throws(() => new Fraction([tooLarge, 1]), /Illegal arguments/);
 });
 
-test('reader frames are typed Frame objects with pixel Buffers', () => {
+test("reader frames are typed Frame objects with pixel Buffers", () => {
     const r = dummyReader(2);
     r.Open();
     try {
@@ -111,13 +111,13 @@ test('reader frames are typed Frame objects with pixel Buffers', () => {
     }
 });
 
-test('JS-created frames can be shared with C++ (shared_ptr)', () => {
+test("JS-created frames can be shared with C++ (shared_ptr)", () => {
     const maxBytes = 10;
     const width = 64;
     const height = 48;
     const missingFrame = 99;
     const cache = new CacheMemory(maxBytes);
-    for (let i = 1; i <= 3; i++) cache.Add(new Frame(i, width, height, '#ff0000'));
+    for (let i = 1; i <= 3; i++) cache.Add(new Frame(i, width, height, "#ff0000"));
     const back = cache.GetFrame(2);
     assert.ok(back);
     assert.equal(back.GetWidth(), width);
@@ -135,7 +135,7 @@ test('JS-created frames can be shared with C++ (shared_ptr)', () => {
     }
 });
 
-test('timeline with clips and effects', () => {
+test("timeline with clips and effects", () => {
     const t = newTimeline();
     const r = dummyReader(2);
     const c = new Clip(r);
@@ -172,16 +172,16 @@ test('timeline with clips and effects', () => {
     }
 });
 
-test('overloads hidden by C++ name hiding still work', () => {
+test("overloads hidden by C++ name hiding still work", () => {
     const blur = new Blur();
-    assert.ok(JSON.parse(blur.Json()).type === 'Blur');
+    assert.ok(JSON.parse(blur.Json()).type === "Blur");
     // EffectBase::Json(int64_t) is hidden by Blur::Json() in C++
-    assert.equal(blur.Json(1), '');
-    blur.SetJson(1, '{}'); // EffectBase::SetJson(int64_t, string)
+    assert.equal(blur.Json(1), "");
+    blur.SetJson(1, "{}"); // EffectBase::SetJson(int64_t, string)
     blur.SetJson(blur.Json());
 });
 
-test('keyframes and iterable SWIG vectors', () => {
+test("keyframes and iterable SWIG vectors", () => {
     const kf = new Keyframe();
     const lastFrame = 30;
     const middleFrame = 15;
@@ -199,33 +199,33 @@ test('keyframes and iterable SWIG vectors', () => {
     assert.equal(new Keyframe(points).GetValue(lastFrame), endValue);
 });
 
-test('native C++ exceptions become JS errors', () => {
-    assert.throws(() => new FFmpegReader('/nonexistent/file.mp4'), /could not open media file/);
+test("native C++ exceptions become JS errors", () => {
+    assert.throws(() => new FFmpegReader("/nonexistent/file.mp4"), /could not open media file/);
     const t = newTimeline();
-    assert.throws(() => t.SetJson('{not json'), Error);
+    assert.throws(() => t.SetJson("{not json"), Error);
 });
 
-test('profiles and comparisons', (t) => {
-    const file = path.join(mediaDir, 'example_profile1');
+test("profiles and comparisons", (t) => {
+    const file = path.join(mediaDir, "example_profile1");
     if (!fs.existsSync(file)) {
         t.skip(`example profiles not found in ${mediaDir}`);
         return;
     }
     const p1 = new Profile(file);
-    const p2 = new Profile(path.join(mediaDir, 'example_profile2'));
+    const p2 = new Profile(path.join(mediaDir, "example_profile2"));
     assert.ok(p1.info.width >= 1);
     assert.ok(p1.isEqual(p1));
     assert.equal(p1.isLessThan(p2), p2.isGreaterThan(p1));
 });
 
-test('Qt text rendering with InitQtApplication', () => {
-    assert.equal(typeof openshot.InitQtApplication(), 'boolean');
+test("Qt text rendering with InitQtApplication", () => {
+    assert.equal(typeof openshot.InitQtApplication(), "boolean");
     assert.equal(openshot.InitQtApplication(), false); // already created
 
     const offset = 0;
     const brightness = 128;
     const r = new openshot.QtHtmlReader(WIDTH, HEIGHT, offset, offset, openshot.GRAVITY_CENTER,
-        '<p>Hello</p>', '* {color:#ffffff; font-size:24pt;}', '#000000');
+        "<p>Hello</p>", "* {color:#ffffff; font-size:24pt;}", "#000000");
     r.Open();
     try {
         const pixels = r.GetFrame(1)?.GetPixelsBytes();
@@ -237,18 +237,18 @@ test('Qt text rendering with InitQtApplication', () => {
     }
 });
 
-test('encode with FFmpegWriter and read back (metadata map is iterable)', (t) => {
-    const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'openshot-node-')), 'out.mp4');
+test("encode with FFmpegWriter and read back (metadata map is iterable)", (t) => {
+    const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "openshot-node-")), "out.mp4");
     const bitRate = 300000;
     const r = dummyReader(1);
     r.Open();
     try {
         const w = new FFmpegWriter(out);
         try {
-            w.SetVideoOptions(true, 'libx264', new Fraction(FPS, 1), WIDTH, HEIGHT, new Fraction(1, 1),
+            w.SetVideoOptions(true, "libx264", new Fraction(FPS, 1), WIDTH, HEIGHT, new Fraction(1, 1),
                 false, false, bitRate);
         } catch {
-            t.skip('libx264 not available');
+            t.skip("libx264 not available");
             return;
         }
         w.Open();
@@ -264,7 +264,7 @@ test('encode with FFmpegWriter and read back (metadata map is iterable)', (t) =>
         assert.equal(rr.info.width, WIDTH);
         assert.ok(rr.info.video_length >= FPS - 1);
         const entries = [...rr.info.metadata];
-        assert.ok(entries.every(([k, v]) => typeof k === 'string' && typeof v === 'string'));
+        assert.ok(entries.every(([k, v]) => typeof k === "string" && typeof v === "string"));
         assert.equal(rr.GetFrame(1)?.GetWidth(), WIDTH);
     } finally {
         rr.Close();

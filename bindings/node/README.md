@@ -12,10 +12,10 @@ with TypeScript declarations generated from the same SWIG parse tree.
 The API mirrors the Python bindings (`bindings/python`).
 
 ```ts
-import { Timeline, Clip, FFmpegReader, Fraction, LAYOUT_STEREO } from 'openshot';
+import { Timeline, Clip, FFmpegReader, Fraction, LAYOUT_STEREO } from "openshot";
 
 const t = new Timeline(1280, 720, new Fraction(30, 1), 44100, 2, LAYOUT_STEREO);
-const clip = new Clip(new FFmpegReader('video.mp4'));
+const clip = new Clip(new FFmpegReader("video.mp4"));
 t.AddClip(clip);
 t.Open();
 
@@ -68,9 +68,9 @@ npm links to the package rather than copying it, so rebuilding libopenshot
 updates your project automatically. Then:
 
 ```ts
-import { FFmpegReader } from 'openshot';
+import { FFmpegReader } from "openshot";
 
-const reader = new FFmpegReader('video.mp4');
+const reader = new FFmpegReader("video.mp4");
 reader.Open();
 console.log(reader.info.width, reader.info.height);
 reader.Close();
@@ -96,7 +96,7 @@ Detach a timeline before letting go of it, or before the script ends:
 ```ts
 const t = new Timeline(1280, 720, new Fraction(30, 1), 44100, 2, LAYOUT_STEREO);
 try {
-    const clip = new Clip(new FFmpegReader('video.mp4'));
+    const clip = new Clip(new FFmpegReader("video.mp4"));
     clip.AddEffect(new Blur());
     t.AddClip(clip);
     t.Open();

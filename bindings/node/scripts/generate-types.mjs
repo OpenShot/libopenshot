@@ -662,7 +662,7 @@ emit("// Do not edit: changes are overwritten when the bindings are rebuilt.");
 emit("// SPDX-License-Identifier: LGPL-3.0-or-later");
 emit("/* eslint-disable */");
 emit(`import { native } from ${JSON.stringify(loaderPath)};`);
-emit("import { makeMapIterable, makeVectorIterable } from './iterable';");
+emit('import { makeMapIterable, makeVectorIterable } from "./iterable";');
 emit("");
 emit("const n: any = native;");
 emit("");

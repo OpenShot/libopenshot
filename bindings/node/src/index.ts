@@ -5,7 +5,7 @@
  * libopenshot for Node.js.
  *
  * Everything in the C++ `openshot` namespace is exported under its C++ name
- * (`import { Timeline, Clip, FFmpegReader } from 'openshot'`).
+ * (`import { Timeline, Clip, FFmpegReader } from "openshot"`).
  *
  * How C++ types appear in JavaScript:
  *  - `std::vector`, `std::pair` and `std::map<string, int>` values are plain arrays / objects.
@@ -18,5 +18,5 @@
  *  - C++ exceptions are thrown as JavaScript `Error`s.
  *  - Calls are synchronous; heavy work belongs in a worker thread.
  */
-export * from './openshot';
-export { native } from './loader';
+export * from "./openshot";
+export { native } from "./loader";
