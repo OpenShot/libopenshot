@@ -69,11 +69,12 @@ function parseXml(xml) {
     const root = { tag: "#root", attrs: {}, children: [], parms: [], bases: [] };
     /** @type {XNode[]} */
     const stack = [root];
-    const re = /<(\/?)([A-Za-z_][\w]*)((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/g;
+    // SWIG writes one tag per line (and leaves ">" unescaped in attribute values)
+    const re = /^[ \t]*<(\/?)([A-Za-z_]\w*)(.*)>[ \t]*$/gm;
     /** owner of attributes: nearest element that isn't a structural list */
     const owner = () => stack.findLast((n) => !LIST_TAGS.has(n.tag)) ?? root;
     for (const m of xml.matchAll(re)) {
-        const [, closing, tag, rawAttrs, selfClosing] = m;
+        const [, closing, tag, rawAttrs] = m;
         if (closing) {
             if (stack.length > 1) {
                 stack.pop();
@@ -99,7 +100,7 @@ function parseXml(xml) {
         } else {
             parent.children.push(node);
         }
-        if (!selfClosing) {
+        if (!rawAttrs.endsWith("/")) {
             stack.push(node);
         }
     }
