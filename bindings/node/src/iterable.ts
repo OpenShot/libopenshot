@@ -18,26 +18,26 @@ interface StringMap {
 
 type Constructor = { prototype: object } | undefined;
 
-function defineIterator(ctor: Constructor, iterator: (this: never) => Iterator<unknown>): void {
+const defineIterator = (ctor: Constructor, iterator: (this: never) => Iterator<unknown>): void => {
     if (!ctor || Symbol.iterator in ctor.prototype) return;
     Object.defineProperty(ctor.prototype, Symbol.iterator, {
         configurable: true,
         writable: true,
         value: iterator,
     });
-}
+};
 
 /** Iterates `get(0) ... get(size() - 1)`. */
-export function makeVectorIterable(ctor: Constructor): void {
+export const makeVectorIterable = (ctor: Constructor): void => {
     defineIterator(ctor, function* (this: SizedVector<unknown>) {
         const n = this.size();
         for (let i = 0; i < n; i++) yield this.get(i);
     });
-}
+};
 
 /** Iterates `[key, value]` pairs. */
-export function makeMapIterable(ctor: Constructor): void {
+export const makeMapIterable = (ctor: Constructor): void => {
     defineIterator(ctor, function* (this: StringMap) {
         for (const key of this.keys()) yield [key, this.get(key)] as [string, string];
     });
-}
+};

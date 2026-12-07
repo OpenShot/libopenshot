@@ -30,9 +30,8 @@ import {
 
 const mediaDir = process.env.OPENSHOT_TEST_MEDIA_DIR ?? path.resolve(__dirname, '..', '..', '..', '..', '..', 'examples');
 
-function dummyReader(seconds = 2.0): DummyReader {
-    return new DummyReader(new Fraction(30, 1), 320, 240, 44100, 2, seconds);
-}
+const dummyReader = (seconds = 2.0): DummyReader =>
+    new DummyReader(new Fraction(30, 1), 320, 240, 44100, 2, seconds);
 
 test('version and constants', () => {
     assert.match(openshot.OPENSHOT_VERSION_FULL, /^\d+\.\d+\.\d+/);
