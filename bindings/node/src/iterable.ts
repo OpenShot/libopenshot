@@ -22,8 +22,8 @@ const defineIterator = (ctor: Constructor, iterator: (this: never) => Iterator<u
     if (!ctor || Symbol.iterator in ctor.prototype) return;
     Object.defineProperty(ctor.prototype, Symbol.iterator, {
         configurable: true,
-        writable: true,
         value: iterator,
+        writable: true,
     });
 };
 
