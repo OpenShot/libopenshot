@@ -30,7 +30,7 @@ import {
 
 const mediaDir = process.env.OPENSHOT_TEST_MEDIA_DIR ?? path.resolve(__dirname, '..', '..', '..', '..', '..', 'examples');
 
-const dummyReader = (seconds = 2.0): DummyReader =>
+const dummyReader = (seconds: number): DummyReader =>
     new DummyReader(new Fraction(30, 1), 320, 240, 44100, 2, seconds);
 
 test('version and constants', () => {
@@ -71,7 +71,7 @@ test('Fraction behaves like a number', () => {
 });
 
 test('reader frames are typed Frame objects with pixel Buffers', () => {
-    const r = dummyReader();
+    const r = dummyReader(2);
     r.Open();
     try {
         assert.equal(r.info.width, 320);
@@ -117,7 +117,7 @@ test('JS-created frames can be shared with C++ (shared_ptr)', () => {
 
 test('timeline with clips and effects', () => {
     const t = new Timeline(320, 240, new Fraction(30, 1), 44100, 2, openshot.LAYOUT_STEREO);
-    const r = dummyReader();
+    const r = dummyReader(2);
     const c = new Clip(r);
     c.Layer(1);
     c.Position(0.0);
@@ -210,7 +210,7 @@ test('Qt text rendering with InitQtApplication', () => {
 
 test('encode with FFmpegWriter and read back (metadata map is iterable)', (t) => {
     const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'openshot-node-')), 'out.mp4');
-    const r = dummyReader(1.0);
+    const r = dummyReader(1);
     r.Open();
     try {
         const w = new FFmpegWriter(out);

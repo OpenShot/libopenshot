@@ -29,7 +29,7 @@ const defineIterator = (ctor: Constructor, iterator: (this: never) => Iterator<u
 
 /** Iterates `get(0) ... get(size() - 1)`. */
 export const makeVectorIterable = (ctor: Constructor): void => {
-    defineIterator(ctor, function* (this: SizedVector<unknown>) {
+    defineIterator(ctor, function* (this: SizedVector<unknown>): Generator<unknown> {
         const n = this.size();
         for (let i = 0; i < n; i++) yield this.get(i);
     });
@@ -37,7 +37,7 @@ export const makeVectorIterable = (ctor: Constructor): void => {
 
 /** Iterates `[key, value]` pairs. */
 export const makeMapIterable = (ctor: Constructor): void => {
-    defineIterator(ctor, function* (this: StringMap) {
-        for (const key of this.keys()) yield [key, this.get(key)] as [string, string];
+    defineIterator(ctor, function* (this: StringMap): Generator<[string, string]> {
+        for (const key of this.keys()) yield [key, this.get(key)];
     });
 };
