@@ -20,12 +20,12 @@
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 
-const [, , xmlPath, outPath, loaderPath = './loader'] = process.argv;
+const [, , xmlPath, outPath, loaderPath = "./loader"] = process.argv;
 if (!xmlPath || !outPath) {
-    console.error('usage: generate-types.mjs <openshot.xml> <out.ts> [loader import path]');
+    console.error("usage: generate-types.mjs <openshot.xml> <out.ts> [loader import path]");
     process.exit(2);
 }
 
@@ -39,13 +39,13 @@ if (!xmlPath || !outPath) {
 function unescapeXml(s) {
     return s.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-f]+);/gi, (_m, e) => {
         switch (e) {
-            case 'lt': return '<';
-            case 'gt': return '>';
-            case 'amp': return '&';
-            case 'quot': return '"';
-            case 'apos': return "'";
+            case "lt": return "<";
+            case "gt": return ">";
+            case "amp": return "&";
+            case "quot": return '"';
+            case "apos": return "'";
             default:
-                return String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
+                return String.fromCodePoint(e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
         }
     });
 }
@@ -61,7 +61,7 @@ function parseTagAttrs(s) {
 /** @param {string} xml @returns {XNode} */
 function parseXml(xml) {
     /** @type {XNode} */
-    const root = { tag: '#root', attrs: {}, children: [], parms: [], bases: [] };
+    const root = { tag: "#root", attrs: {}, children: [], parms: [], bases: [] };
     /** @type {XNode[]} */
     const stack = [root];
     const re = /<(\/?)([A-Za-z_][\w]*)((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/g;
@@ -69,7 +69,7 @@ function parseXml(xml) {
     const owner = () => {
         for (let i = stack.length - 1; i >= 0; i--) {
             const t = stack[i].tag;
-            if (t !== 'attributelist' && t !== 'baselist' && t !== 'parmlist') return stack[i];
+            if (t !== "attributelist" && t !== "baselist" && t !== "parmlist") return stack[i];
         }
         return root;
     };
@@ -80,18 +80,18 @@ function parseXml(xml) {
             continue;
         }
         const attrs = parseTagAttrs(rawAttrs);
-        if (tag === 'attribute') {
-            owner().attrs[attrs.name] = attrs.value ?? '';
+        if (tag === "attribute") {
+            owner().attrs[attrs.name] = attrs.value ?? "";
             continue;
         }
-        if (tag === 'base') {
+        if (tag === "base") {
             owner().bases.push(attrs.name);
             continue;
         }
         const parent = stack[stack.length - 1];
         /** @type {XNode} */
         const node = { tag, attrs: {}, children: [], parms: [], bases: [], parent };
-        if (tag === 'parm') {
+        if (tag === "parm") {
             // parm attributes live in its own attributelist; collect after close
             const pOwner = owner();
             pOwner.children.push(node);
@@ -105,7 +105,7 @@ function parseXml(xml) {
     const fixParms = (n) => {
         const keep = [];
         for (const c of n.children) {
-            if (c.tag === 'parm') n.parms.push(c.attrs);
+            if (c.tag === "parm") n.parms.push(c.attrs);
             else keep.push(c);
         }
         n.children = keep;
@@ -126,9 +126,9 @@ function splitType(t) {
     let depth = 0, start = 0;
     for (let i = 0; i < t.length; i++) {
         const c = t[i];
-        if (c === '(' || c === '<') depth++;
-        else if (c === ')' || c === '>') depth--;
-        else if (c === '.' && depth === 0) {
+        if (c === "(" || c === "<") depth++;
+        else if (c === ")" || c === ">") depth--;
+        else if (c === "." && depth === 0) {
             prefix.push(t.slice(start, i));
             start = i + 1;
         }
@@ -139,16 +139,16 @@ function splitType(t) {
 /** Parse "name<(a,b)>" into name and template argument type strings.
  * @param {string} base */
 function splitTemplate(base) {
-    const i = base.indexOf('<(');
-    if (i < 0 || !base.endsWith(')>')) return { name: base.trim(), args: /** @type {string[]} */ ([]) };
+    const i = base.indexOf("<(");
+    if (i < 0 || !base.endsWith(")>")) return { name: base.trim(), args: /** @type {string[]} */ ([]) };
     const inner = base.slice(i + 2, -2);
     const args = [];
     let depth = 0, start = 0;
     for (let j = 0; j < inner.length; j++) {
         const c = inner[j];
-        if (c === '(' || c === '<') depth++;
-        else if (c === ')' || c === '>') depth--;
-        else if (c === ',' && depth === 0) {
+        if (c === "(" || c === "<") depth++;
+        else if (c === ")" || c === ">") depth--;
+        else if (c === "," && depth === 0) {
             args.push(inner.slice(start, j));
             start = j + 1;
         }
@@ -160,27 +160,27 @@ function splitTemplate(base) {
 /** Return-type prefix from a function decl like "q(const).f(int).p."
  * @param {string} decl */
 function returnPrefix(decl) {
-    const { prefix } = splitType(decl + 'X');
-    const f = prefix.findIndex((e) => e.startsWith('f('));
+    const { prefix } = splitType(decl + "X");
+    const f = prefix.findIndex((e) => e.startsWith("f("));
     return f < 0 ? prefix : prefix.slice(f + 1);
 }
 
 const NUMBER_TYPES = new Set([
-    'short', 'unsigned short', 'int', 'unsigned int', 'unsigned', 'signed', 'long', 'unsigned long',
-    'long long', 'unsigned long long', 'float', 'double', 'long double', 'size_t', 'ssize_t',
-    'ptrdiff_t', 'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t', 'int64_t',
-    'uint64_t', 'intptr_t', 'uintptr_t', 'signed char', 'unsigned char', 'std::size_t',
-    'std::int64_t', 'std::uint64_t', 'std::int32_t', 'std::uint32_t', 'std::uint8_t',
+    "short", "unsigned short", "int", "unsigned int", "unsigned", "signed", "long", "unsigned long",
+    "long long", "unsigned long long", "float", "double", "long double", "size_t", "ssize_t",
+    "ptrdiff_t", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t",
+    "uint64_t", "intptr_t", "uintptr_t", "signed char", "unsigned char", "std::size_t",
+    "std::int64_t", "std::uint64_t", "std::int32_t", "std::uint32_t", "std::uint8_t",
 ]);
 
 /* Types converted to plain JS values by OPENSHOT_NODE_NATIVE (node_typemaps.i) */
-const NATIVE_SEQUENCES = new Set(['std::vector', 'std::list']);
+const NATIVE_SEQUENCES = new Set(["std::vector", "std::list"]);
 
 /* ------------------------------------------------------------------------
  * Collect declarations
  * ---------------------------------------------------------------------- */
 
-const xml = readFileSync(xmlPath, 'utf8');
+const xml = readFileSync(xmlPath, "utf8");
 const root = parseXml(xml);
 
 /** @type {Map<string, XNode>} C++ qualified name -> class node */
@@ -200,46 +200,46 @@ const ptrListTypes = new Set();
 
 /** @param {XNode} n @param {string} ns */
 function qualify(n, ns) {
-    const name = n.attrs.name ?? '';
-    return name.includes('::') || !ns ? name : `${ns}::${name}`;
+    const name = n.attrs.name ?? "";
+    return name.includes("::") || !ns ? name : `${ns}::${name}`;
 }
 
 /** @param {XNode} n */
-const isIgnored = (n) => n.attrs.feature_ignore === '1';
+const isIgnored = (n) => n.attrs.feature_ignore === "1";
 
 /** @param {XNode} n @param {string} ns @param {boolean} inClass */
 function collect(n, ns, inClass) {
     for (const c of n.children) {
         switch (c.tag) {
-            case 'namespace':
+            case "namespace":
                 collect(c, ns ? `${ns}::${c.attrs.name}` : c.attrs.name, false);
                 break;
-            case 'include':
-            case 'extend':
-            case 'insert':
-            case 'module':
-            case 'top':
+            case "include":
+            case "extend":
+            case "insert":
+            case "module":
+            case "top":
                 collect(c, ns, inClass);
                 break;
-            case 'template':
+            case "template":
                 // %template instantiations appear as sibling class nodes
                 break;
-            case 'class':
+            case "class":
                 if (!isIgnored(c) && c.attrs.sym_name) {
-                    const cpp = c.attrs.name.includes('::') ? c.attrs.name : qualify(c, ns);
+                    const cpp = c.attrs.name.includes("::") ? c.attrs.name : qualify(c, ns);
                     classesByCpp.set(cpp, c);
-                    if (c.attrs.is_wrapped === '1' || c.attrs.member_functions !== undefined) {
+                    if (c.attrs.is_wrapped === "1" || c.attrs.member_functions !== undefined) {
                         classesByJs.set(c.attrs.sym_name, c);
                     }
                     if (c.attrs.classtype) classesByCpp.set(c.attrs.classtype, c);
                 }
-                if (!inClass) collect(c, c.attrs.name?.includes('::') ? c.attrs.name : qualify(c, ns), true);
+                if (!inClass) collect(c, c.attrs.name?.includes("::") ? c.attrs.name : qualify(c, ns), true);
                 break;
-            case 'enum':
+            case "enum":
                 if (c.attrs.name) enumNames.add(qualify(c, ns)).add(c.attrs.name);
                 if (!inClass) {
                     for (const item of c.children) {
-                        if (item.tag !== 'enumitem') continue;
+                        if (item.tag !== "enumitem") continue;
                         // enum class items are exported as <Enum>_<Item> (as in Python)
                         if (c.attrs.scopedenum && item.attrs.sym_name && c.attrs.sym_name) {
                             item.attrs.sym_name = `${c.attrs.sym_name}_${item.attrs.sym_name}`;
@@ -248,27 +248,27 @@ function collect(n, ns, inClass) {
                     }
                 }
                 break;
-            case 'cdecl':
-                if (c.attrs.kind === 'typedef') {
+            case "cdecl":
+                if (c.attrs.kind === "typedef") {
                     typedefs.set(qualify(c, ns), c.attrs.type);
                     typedefs.set(c.attrs.name, c.attrs.type);
                 } else if (!inClass && !c.attrs.ismember) {
                     globals.push(c);
                 }
                 break;
-            case 'constant':
+            case "constant":
                 if (!inClass) globals.push(c);
                 break;
-            case 'typemap':
+            case "typemap":
                 for (const item of c.children) {
-                    if (item.tag !== 'typemapitem') continue;
-                    const code = c.attrs.code ?? '';
-                    const ty = item.parms[0]?.type ?? item.attrs.type ?? '';
-                    if (c.attrs.method === 'out' && code.includes('WrapShared<')) {
+                    if (item.tag !== "typemapitem") continue;
+                    const code = c.attrs.code ?? "";
+                    const ty = item.parms[0]?.type ?? item.attrs.type ?? "";
+                    if (c.attrs.method === "out" && code.includes("WrapShared<")) {
                         const m = /^std::shared_ptr<\((.*)\)>$/.exec(ty);
                         if (m) sharedPtrTypes.add(m[1]);
                     }
-                    if (c.attrs.method === 'out' && code.includes('WrapPtrSeq(')) {
+                    if (c.attrs.method === "out" && code.includes("WrapPtrSeq(")) {
                         const m = /^std::list<\(p\.(.*)\)>$/.exec(ty);
                         if (m) ptrListTypes.add(m[1]);
                     }
@@ -279,7 +279,7 @@ function collect(n, ns, inClass) {
         }
     }
 }
-collect(root, '', false);
+collect(root, "", false);
 
 /* ------------------------------------------------------------------------
  * Type mapping
@@ -317,15 +317,15 @@ function findClass(name) {
 function canonical(t) {
     const { prefix, base } = splitType(t);
     const { name, args } = splitTemplate(base);
-    let n = resolveTypedef(name).replace(/^openshot::/, '');
-    if (n === 'string') n = 'std::string';
+    let n = resolveTypedef(name).replace(/^openshot::/, "");
+    if (n === "string") n = "std::string";
     // drop std::less<..> / std::allocator<..> defaults
     const a = args.filter((x) => !/^std::(less|allocator)</.test(x)).map(canonical);
-    return prefix.join('.') + (prefix.length ? '.' : '') + n + (a.length ? `<(${a.join(',')})>` : '');
+    return prefix.join(".") + (prefix.length ? "." : "") + n + (a.length ? `<(${a.join(",")})>` : "");
 }
 
 /** Is this an enum type? @param {string} name */
-const isEnum = (name) => enumNames.has(name) || enumNames.has(name.replace(/^openshot::/, ''))
+const isEnum = (name) => enumNames.has(name) || enumNames.has(name.replace(/^openshot::/, ""))
     || enumNames.has(`openshot::${name}`);
 
 /**
@@ -336,57 +336,57 @@ const isEnum = (name) => enumNames.has(name) || enumNames.has(name.replace(/^ope
  */
 function tsType(t, dir) {
     const { prefix, base } = splitType(t);
-    const quals = prefix.filter((e) => !e.startsWith('q('));
+    const quals = prefix.filter((e) => !e.startsWith("q("));
     const { name: rawName, args } = splitTemplate(base);
     const name = resolveTypedef(rawName);
 
-    if (quals.some((e) => e.startsWith('a(') || e.startsWith('f(') || e.startsWith('m('))) return 'SwigObject';
-    const pointers = quals.filter((e) => e === 'p').length;
-    const isRef = quals.includes('r') || quals.includes('z');
+    if (quals.some((e) => e.startsWith("a(") || e.startsWith("f(") || e.startsWith("m("))) return "SwigObject";
+    const pointers = quals.filter((e) => e === "p").length;
+    const isRef = quals.includes("r") || quals.includes("z");
 
-    if (name === 'void') return pointers ? 'SwigObject' : 'void';
-    if (name === 'char' || name === 'signed char') {
-        if (pointers === 1 && name === 'char') return 'string';
-        if (pointers === 0) return 'string';
+    if (name === "void") return pointers ? "SwigObject" : "void";
+    if (name === "char" || name === "signed char") {
+        if (pointers === 1 && name === "char") return "string";
+        if (pointers === 0) return "string";
     }
-    if (pointers > 1) return 'SwigObject';
+    if (pointers > 1) return "SwigObject";
 
     if (pointers === 0) {
-        if (name === 'bool') return 'boolean';
-        if (NUMBER_TYPES.has(name)) return 'number';
-        if (name === 'std::string' || name === 'string') return 'string';
+        if (name === "bool") return "boolean";
+        if (NUMBER_TYPES.has(name)) return "number";
+        if (name === "std::string" || name === "string") return "string";
         if (isEnum(name)) return enumTypeName(name);
-        if (name === 'openshot_node::ByteBuffer') return 'Buffer | null';
-        if (name === 'std::shared_ptr' && args.length === 1) {
+        if (name === "openshot_node::ByteBuffer") return "Buffer | null";
+        if (name === "std::shared_ptr" && args.length === 1) {
             const inner = canonical(args[0]);
             const known = [...sharedPtrTypes].some((s) => canonical(s) === inner);
             if (known) {
                 const cls = findClass(splitType(args[0]).base);
-                return `${cls ? cls.attrs.sym_name : 'SwigObject'} | null`;
+                return `${cls ? cls.attrs.sym_name : "SwigObject"} | null`;
             }
-            return 'SwigObject';
+            return "SwigObject";
         }
-        if (name === 'std::list' && args.length >= 1 && splitType(args[0]).prefix.includes('p')) {
+        if (name === "std::list" && args.length >= 1 && splitType(args[0]).prefix.includes("p")) {
             const elem = splitType(args[0]).base;
             const known = [...ptrListTypes].some((s) => canonical(s) === canonical(elem));
             const cls = findClass(elem);
             if (known && cls) return `${cls.attrs.sym_name}[]`;
-            return 'SwigObject';
+            return "SwigObject";
         }
-        if (name === 'std::vector' && args.length >= 1 && splitTemplate(splitType(args[0]).base).name === 'std::shared_ptr') {
+        if (name === "std::vector" && args.length >= 1 && splitTemplate(splitType(args[0]).base).name === "std::shared_ptr") {
             const sp = splitTemplate(splitType(args[0]).base);
             const cls = findClass(splitType(sp.args[0]).base);
             if (cls && [...sharedPtrTypes].some((s) => canonical(s) === canonical(sp.args[0]))) {
                 return `${cls.attrs.sym_name}[]`;
             }
-            return 'SwigObject';
+            return "SwigObject";
         }
         // Wrapped template instantiations (e.g. CoordinateVector) take priority
         const cls = findClass(base);
         if (cls) return cls.attrs.sym_name;
         const native = nativeType(name, args);
         if (native) return native;
-        return 'SwigObject';
+        return "SwigObject";
     }
 
     // single pointer / reference to a class
@@ -396,29 +396,29 @@ function tsType(t, dir) {
         return `${cls.attrs.sym_name} | null`;
     }
     if (isRef) return tsType(base, dir);
-    if (NUMBER_TYPES.has(name) || name === 'bool') return 'SwigObject';
+    if (NUMBER_TYPES.has(name) || name === "bool") return "SwigObject";
     const native = nativeType(name, args);
     if (native) return native; // pointer to a natively converted container (member variable)
-    return 'SwigObject';
+    return "SwigObject";
 }
 
 /** TS type for value containers converted by OPENSHOT_NODE_NATIVE.
  * @param {string} name @param {string[]} args @returns {string|undefined} */
 function nativeType(name, args) {
     const elem = (/** @type {string} */ a) => {
-        const r = tsType(a, 'out');
-        return r === 'SwigObject' ? undefined : r;
+        const r = tsType(a, "out");
+        return r === "SwigObject" ? undefined : r;
     };
     if (NATIVE_SEQUENCES.has(name) && args.length >= 1) {
         const e = elem(args[0]);
         if (!e) return undefined;
         return /[ |]/.test(e) ? `Array<${e}>` : `${e}[]`;
     }
-    if (name === 'std::pair' && args.length === 2) {
+    if (name === "std::pair" && args.length === 2) {
         const a = elem(args[0]), b = elem(args[1]);
         return a && b ? `[${a}, ${b}]` : undefined;
     }
-    if (name === 'std::map' && args.length >= 2 && canonical(args[0]) === 'std::string') {
+    if (name === "std::map" && args.length >= 2 && canonical(args[0]) === "std::string") {
         const v = elem(args[1]);
         return v ? `Record<string, ${v}>` : undefined;
     }
@@ -429,8 +429,8 @@ function nativeType(name, args) {
 const enumAliases = new Map();
 /** @param {string} name */
 function enumTypeName(name) {
-    const short = name.split('::').pop() ?? name;
-    if (!/^[A-Za-z_]\w*$/.test(short) || classesByJs.has(short)) return 'number';
+    const short = name.split("::").pop() ?? name;
+    if (!/^[A-Za-z_]\w*$/.test(short) || classesByJs.has(short)) return "number";
     enumAliases.set(short, name);
     return short;
 }
@@ -440,16 +440,16 @@ function enumTypeName(name) {
  * ---------------------------------------------------------------------- */
 
 const RESERVED = new Set([
-    'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do',
-    'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in',
-    'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try',
-    'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'implements', 'interface',
-    'package', 'private', 'protected', 'public', 'await', 'arguments', 'eval',
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+    "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in",
+    "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try",
+    "typeof", "var", "void", "while", "with", "yield", "let", "static", "implements", "interface",
+    "package", "private", "protected", "public", "await", "arguments", "eval",
 ]);
 
 /** @param {Record<string,string>[]} parms @returns {string} */
 function paramList(parms) {
-    const visible = parms.filter((p) => p.type !== 'v(...)' && p.type !== 'void');
+    const visible = parms.filter((p) => p.type !== "v(...)" && p.type !== "void");
     // compactdefaultargs: a parameter is optional when it and all following ones have defaults
     let firstOptional = visible.length;
     for (let i = visible.length - 1; i >= 0; i--) {
@@ -458,19 +458,19 @@ function paramList(parms) {
     }
     const used = new Set();
     return visible.map((p, i) => {
-        let name = (p.name ?? '').replace(/\W/g, '_') || `arg${i}`;
+        let name = (p.name ?? "").replace(/\W/g, "_") || `arg${i}`;
         if (RESERVED.has(name) || /^\d/.test(name)) name = `${name}_`;
         while (used.has(name)) name = `${name}_`;
         used.add(name);
-        const opt = i >= firstOptional ? '?' : '';
-        return `${name}${opt}: ${tsType(p.type, 'in')}`;
-    }).join(', ');
+        const opt = i >= firstOptional ? "?" : "";
+        return `${name}${opt}: ${tsType(p.type, "in")}`;
+    }).join(", ");
 }
 
 /** @param {XNode} fn */
 function returnType(fn) {
-    const full = returnPrefix(fn.attrs.decl ?? '').map((e) => e + '.').join('') + (fn.attrs.type ?? 'void');
-    return tsType(full, 'out');
+    const full = returnPrefix(fn.attrs.decl ?? "").map((e) => e + ".").join("") + (fn.attrs.type ?? "void");
+    return tsType(full, "out");
 }
 
 /** @param {string} s */
@@ -494,44 +494,44 @@ function members(cls) {
     /** @param {XNode} n */
     const walk = (n) => {
         for (const c of n.children) {
-            if (c.tag === 'extend') walk(c);
-            else if (['cdecl', 'constructor', 'destructor'].includes(c.tag)) out.push(c);
+            if (c.tag === "extend") walk(c);
+            else if (["cdecl", "constructor", "destructor"].includes(c.tag)) out.push(c);
         }
     };
     walk(cls);
-    return out.filter((m) => m.attrs.wrap_name && !isIgnored(m) && (m.attrs.access ?? 'public') === 'public');
+    return out.filter((m) => m.attrs.wrap_name && !isIgnored(m) && (m.attrs.access ?? "public") === "public");
 }
 
 /** Which classes are std::vector / std::map instantiations (made iterable at load) */
 /** @param {XNode} cls */
 function templateKind(cls) {
-    const { name, args } = splitTemplate(cls.attrs.name ?? '');
-    if (name === 'std::vector') return { kind: 'vector', elem: tsType(args[0], 'out') };
-    if (name === 'std::map') return { kind: 'map', key: tsType(args[0], 'out'), value: tsType(args[1], 'out') };
+    const { name, args } = splitTemplate(cls.attrs.name ?? "");
+    if (name === "std::vector") return { kind: "vector", elem: tsType(args[0], "out") };
+    if (name === "std::map") return { kind: "map", key: tsType(args[0], "out"), value: tsType(args[1], "out") };
     return undefined;
 }
 
 const lines = [];
-const emit = (/** @type {string} */ s = '') => lines.push(s);
+const emit = (/** @type {string} */ s = "") => lines.push(s);
 
-emit('// Generated by bindings/node/scripts/generate-types.mjs from the SWIG parse tree.');
-emit('// Do not edit: changes are overwritten when the bindings are rebuilt.');
-emit('// SPDX-License-Identifier: LGPL-3.0-or-later');
-emit('/* eslint-disable */');
+emit("// Generated by bindings/node/scripts/generate-types.mjs from the SWIG parse tree.");
+emit("// Do not edit: changes are overwritten when the bindings are rebuilt.");
+emit("// SPDX-License-Identifier: LGPL-3.0-or-later");
+emit("/* eslint-disable */");
 emit(`import { native } from ${JSON.stringify(loaderPath)};`);
 emit("import { makeMapIterable, makeVectorIterable } from './iterable';");
-emit('');
-emit('const n: any = native;');
-emit('');
-emit('/** An opaque wrapped C++ pointer (a type that has no dedicated JS class). */');
-emit('export interface SwigObject {');
-emit('    toString(): string;');
-emit('}');
-emit('');
+emit("");
+emit("const n: any = native;");
+emit("");
+emit("/** An opaque wrapped C++ pointer (a type that has no dedicated JS class). */");
+emit("export interface SwigObject {");
+emit("    toString(): string;");
+emit("}");
+emit("");
 
 /** Arity range of a parameter list. @param {Record<string,string>[]} parms */
 function arity(parms) {
-    const visible = parms.filter((p) => p.type !== 'v(...)' && p.type !== 'void');
+    const visible = parms.filter((p) => p.type !== "v(...)" && p.type !== "void");
     let min = visible.length;
     for (let i = visible.length - 1; i >= 0 && visible[i].value !== undefined; i--) min = i;
     return { min, max: visible.length };
@@ -552,29 +552,29 @@ for (const cls of [...classesByJs.values()].sort((a, b) => a.attrs.sym_name.loca
     const tk = templateKind(cls);
     for (const m of members(cls)) {
         const name = m.attrs.sym_name;
-        if (!name || m.tag === 'destructor') continue;
-        if (m.tag === 'constructor') {
+        if (!name || m.tag === "destructor") continue;
+        if (m.tag === "constructor") {
             info.ctors.push(`    new (${paramList(m.parms)}): ${js};`);
             continue;
         }
-        const isStatic = m.attrs.storage === 'static';
-        if (m.attrs.kind === 'variable') {
-            const ro = m.attrs.feature_immutable === '1' || (m.attrs.type ?? '').startsWith('q(const)') ? 'readonly ' : '';
-            (isStatic ? info.stat : info.inst).push(`    ${ro}${jsName(name)}: ${tsType(m.attrs.type, 'out')};`);
-        } else if (m.attrs.kind === 'function') {
+        const isStatic = m.attrs.storage === "static";
+        if (m.attrs.kind === "variable") {
+            const ro = m.attrs.feature_immutable === "1" || (m.attrs.type ?? "").startsWith("q(const)") ? "readonly " : "";
+            (isStatic ? info.stat : info.inst).push(`    ${ro}${jsName(name)}: ${tsType(m.attrs.type, "out")};`);
+        } else if (m.attrs.kind === "function") {
             const sig = `${jsName(name)}(${paramList(m.parms)}): ${returnType(m)}`;
             if (isStatic) {
                 info.stat.push(`    ${sig};`);
             } else {
                 if (!info.methods.has(name)) info.methods.set(name, []);
                 const list = /** @type {Overload[]} */ (info.methods.get(name));
-                const key = m.parms.filter((p) => p.type !== 'void').map((p) => tsType(p.type, 'in')).join(',');
+                const key = m.parms.filter((p) => p.type !== "void").map((p) => tsType(p.type, "in")).join(",");
                 if (!list.some((o) => o.key === key)) list.push({ sig, key, ...arity(m.parms) });
             }
         }
     }
-    if (tk?.kind === 'vector') info.inst.push(`    [Symbol.iterator](): IterableIterator<${tk.elem}>;`);
-    if (tk?.kind === 'map') info.inst.push(`    [Symbol.iterator](): IterableIterator<[${tk.key}, ${tk.value}]>;`);
+    if (tk?.kind === "vector") info.inst.push(`    [Symbol.iterator](): IterableIterator<${tk.elem}>;`);
+    if (tk?.kind === "map") info.inst.push(`    [Symbol.iterator](): IterableIterator<[${tk.key}, ${tk.value}]>;`);
     infos.set(js, info);
 }
 
@@ -604,7 +604,7 @@ function effective(info) {
                 if (!o.hiddenFrom) {
                     hiddenCount++;
                     console.warn(`generate-types: ${info.js}.${name} hides ${where}.${o.sig}` +
-                        ' (declared @deprecated; add an %extend in openshot.i to make it callable)');
+                        " (declared @deprecated; add an %extend in openshot.i to make it callable)");
                 }
             }
         }
@@ -628,23 +628,23 @@ for (const info of infos.values()) {
             methodLines.push(`    ${o.sig};`);
         }
     }
-    const ext = base ? ` extends ${base.attrs.sym_name}` : ' extends SwigObject';
+    const ext = base ? ` extends ${base.attrs.sym_name}` : " extends SwigObject";
     const block = [];
     block.push(`/** C++ \`${cls.attrs.name}\` */`);
     block.push(`export interface ${js}${ext} {`);
     block.push(...dedupe(info.inst), ...methodLines);
-    block.push('}');
+    block.push("}");
     block.push(`export interface ${js}Constructor extends Function {`);
     block.push(...dedupe(info.ctors));
     block.push(`    readonly prototype: ${js};`);
     block.push(...dedupe(info.stat));
-    block.push('}');
+    block.push("}");
     block.push(`export const ${js}: ${js}Constructor = n.${js};`);
     const tk = templateKind(cls);
-    if (tk?.kind === 'vector') block.push(`makeVectorIterable(${js});`);
-    if (tk?.kind === 'map') block.push(`makeMapIterable(${js});`);
-    block.push('');
-    classBlocks.push(block.join('\n'));
+    if (tk?.kind === "vector") block.push(`makeVectorIterable(${js});`);
+    if (tk?.kind === "map") block.push(`makeMapIterable(${js});`);
+    block.push("");
+    classBlocks.push(block.join("\n"));
 }
 
 /** @param {string[]} arr */
@@ -658,13 +658,13 @@ const consts = [];
 for (const g of globals) {
     const name = g.attrs.sym_name;
     if (!name || isIgnored(g) || !g.attrs.wrap_name) continue;
-    if (g.tag === 'cdecl' && g.attrs.kind === 'function') {
+    if (g.tag === "cdecl" && g.attrs.kind === "function") {
         if (!fnOverloads.has(name)) fnOverloads.set(name, []);
         fnOverloads.get(name).push(`(${paramList(g.parms)}): ${returnType(g)}`);
-    } else if (g.tag === 'cdecl' && g.attrs.kind === 'variable') {
-        consts.push({ name, type: tsType(g.attrs.type, 'out'), mutable: g.attrs.feature_immutable !== '1' });
+    } else if (g.tag === "cdecl" && g.attrs.kind === "variable") {
+        consts.push({ name, type: tsType(g.attrs.type, "out"), mutable: g.attrs.feature_immutable !== "1" });
     } else {
-        consts.push({ name, type: tsType(g.attrs.type ?? 'int', 'out'), mutable: false });
+        consts.push({ name, type: tsType(g.attrs.type ?? "int", "out"), mutable: false });
     }
 }
 
@@ -672,7 +672,7 @@ for (const [alias, cpp] of [...enumAliases].sort()) {
     emit(`/** C++ enum \`${cpp}\` (values are exported as numeric constants) */`);
     emit(`export type ${alias} = number;`);
 }
-emit('');
+emit("");
 for (const b of classBlocks) emit(b);
 
 for (const [name, sigs] of [...fnOverloads].sort()) {
@@ -681,7 +681,7 @@ for (const [name, sigs] of [...fnOverloads].sort()) {
     for (const s of uniq) emit(`    ${s};`);
     emit(`} = n.${name};`);
 }
-emit('');
+emit("");
 const seenConst = new Set();
 for (const c of consts) {
     if (seenConst.has(c.name) || classesByJs.has(c.name) || fnOverloads.has(c.name)) continue;
@@ -691,7 +691,7 @@ for (const c of consts) {
     }
     emit(`export const ${c.name}: ${c.type} = n.${c.name};`);
 }
-emit('');
+emit("");
 mkdirSync(dirname(outPath), { recursive: true });
-writeFileSync(outPath, lines.join('\n'));
+writeFileSync(outPath, lines.join("\n"));
 console.log(`generate-types: ${classesByJs.size} classes, ${fnOverloads.size} functions, ${seenConst.size} constants -> ${outPath}`);
