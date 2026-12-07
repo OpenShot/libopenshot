@@ -28,7 +28,8 @@ import {
     Timeline,
 } from '../src';
 
-const mediaDir = process.env.OPENSHOT_TEST_MEDIA_DIR ?? path.resolve(__dirname, '..', '..', '..', '..', '..', 'examples');
+const mediaDir = process.env.OPENSHOT_TEST_MEDIA_DIR
+    ?? path.resolve(__dirname, '..', '..', '..', '..', '..', 'examples');
 
 const dummyReader = (seconds: number): DummyReader =>
     new DummyReader(new Fraction(30, 1), 320, 240, 44100, 2, seconds);
