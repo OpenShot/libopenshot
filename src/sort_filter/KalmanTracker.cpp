@@ -22,15 +22,9 @@ void KalmanTracker::init_kf(
 
 	measurement = Mat::zeros(measureNum, 1, CV_32F);
 
-	kf.transitionMatrix = (Mat_<float>(8, 8) << 1, 0, 0, 0, 1, 0, 0, 0,
-
-						   0, 1, 0, 0, 0, 1, 0, 0,
-						   0, 0, 1, 0, 0, 0, 1, 0,
-						   0, 0, 0, 1, 0, 0, 0, 1,
-						   0, 0, 0, 0, 1, 0, 0, 0,
-						   0, 0, 0, 0, 0, 1, 0, 0,
-						   0, 0, 0, 0, 0, 0, 1, 0,
-						   0, 0, 0, 0, 0, 0, 0, 1);
+	kf.transitionMatrix = Mat::eye(stateNum, stateNum, CV_32F);
+	for (int index = 0; index < measureNum; ++index)
+		kf.transitionMatrix.at<float>(index, index + measureNum) = 1.0f;
 
 	setIdentity(kf.measurementMatrix);
 	setIdentity(kf.processNoiseCov, Scalar::all(1e-1));
