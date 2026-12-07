@@ -25,7 +25,7 @@ import { dirname } from "node:path";
 
 const [, , xmlPath, outPath, loaderPath = "./loader"] = process.argv;
 if (!xmlPath || !outPath) {
-    console.error("usage: generate-types.mjs <openshot.xml> <out.ts> [loader import path]");
+    process.stderr.write("usage: generate-types.mjs <openshot.xml> <out.ts> [loader import path]\n");
     process.exit(2);
 }
 
@@ -716,8 +716,8 @@ function effective(info) {
                 merged.push({ ...o, hiddenFrom: where });
                 if (!o.hiddenFrom) {
                     hiddenCount++;
-                    console.warn(`generate-types: ${info.js}.${name} hides ${where}.${o.sig}` +
-                        " (declared @deprecated; add an %extend in openshot.i to make it callable)");
+                    process.stderr.write(`generate-types: ${info.js}.${name} hides ${where}.${o.sig}` +
+                        " (declared @deprecated; add an %extend in openshot.i to make it callable)\n");
                 }
             }
         }
@@ -823,4 +823,4 @@ for (const c of consts) {
 emit("");
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, lines.join("\n"));
-console.log(`generate-types: ${classesByJs.size} classes, ${fnOverloads.size} functions, ${seenConst.size} constants -> ${outPath}`);
+process.stdout.write(`generate-types: ${classesByJs.size} classes, ${fnOverloads.size} functions, ${seenConst.size} constants -> ${outPath}\n`);
