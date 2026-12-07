@@ -17,6 +17,13 @@
 //
 import * as openshot from 'openshot';
 
+const FRAME_COUNT = 100;
+const WIDTH = 1280;
+const HEIGHT = 720;
+const FPS = 30;
+const VIDEO_BIT_RATE = 3000000;
+const OFFSET = -16;
+
 // QtHtmlReader renders with Qt, which needs a QGuiApplication
 openshot.InitQtApplication();
 
@@ -29,10 +36,10 @@ const cssCode = `
 
 // Create a QtHtmlReader
 const r = new openshot.QtHtmlReader(
-    1280, // width
-    720, // height
-    -16, // x offset
-    -16, // y offset
+    WIDTH,
+    HEIGHT,
+    OFFSET, // x offset
+    OFFSET, // y offset
     openshot.GRAVITY_BOTTOM_RIGHT,
     htmlCode,
     cssCode,
@@ -45,8 +52,8 @@ r.DisplayInfo(); // Display metadata
 // Set up Writer
 const w = new openshot.FFmpegWriter('nodeHtmlExample.mp4');
 
-w.SetVideoOptions(true, 'libx264', new openshot.Fraction(30000, 1000), 1280, 720,
-    new openshot.Fraction(1, 1), false, false, 3000000);
+w.SetVideoOptions(true, 'libx264', new openshot.Fraction(FPS, 1), WIDTH, HEIGHT,
+    new openshot.Fraction(1, 1), false, false, VIDEO_BIT_RATE);
 
 const metadata = w.info.metadata;
 metadata.set('title', 'testtest');
@@ -60,8 +67,8 @@ metadata.set('copyright', 'copyright OpenShot!');
 // Open the Writer
 w.Open();
 
-// Grab 100 frames from Reader and encode to Writer
-for (let frame = 1; frame <= 100; frame++) {
+// Grab frames from Reader and encode to Writer
+for (let frame = 1; frame <= FRAME_COUNT; frame++) {
     const f = r.GetFrame(frame);
     if (f) w.WriteFrame(f);
 }
