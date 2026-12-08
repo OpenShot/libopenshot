@@ -217,7 +217,7 @@ function collectNamespace(c, ns) {
 /** @param {XNode} c @param {string} cpp qualified C++ name */
 function registerClass(c, cpp) {
     classesByCpp.set(cpp, c);
-    if (c.attrs.is_wrapped === "1" || c.attrs.member_functions !== undefined) {
+    if (c.attrs.is_wrapped === "1" || Object.hasOwn(c.attrs, "member_functions")) {
         classesByJs.set(c.attrs.sym_name, c);
     }
     if (c.attrs.classtype) {
@@ -331,14 +331,14 @@ collect(root, "", false);
 function resolveTypedef(name, seen = new Set()) {
     const next = typedefs.get(name);
     // pointer typedefs: leave as is
-    if (next === undefined || seen.has(name) || splitType(next).prefix.length > 0) {
+    if (!next || seen.has(name) || splitType(next).prefix.length > 0) {
         return name;
     }
     return resolveTypedef(next, seen.add(name));
 }
 
 /** @param {XNode|undefined} c */
-const isWrapped = (c) => c !== undefined && classesByJs.has(c.attrs.sym_name);
+const isWrapped = (c) => Boolean(c && classesByJs.has(c.attrs.sym_name));
 
 /** Find a wrapped class for a C++ name (qualified or not). @param {string} name */
 function findClass(name) {
@@ -354,7 +354,7 @@ function findCanonicalClass(name) {
             return c;
         }
     }
-    return undefined;
+    return null;
 }
 
 /** Canonical form of a type for comparisons. @param {string} t @returns {string} */
@@ -477,7 +477,7 @@ function classArrayType(types, elem) {
 /** @param {string[]} args */
 function sharedPtrType(args) {
     if (args.length !== 1) {
-        return undefined;
+        return null;
     }
     if (!includesType(sharedPtrTypes, args[0])) {
         return OPAQUE;
@@ -489,13 +489,13 @@ function sharedPtrType(args) {
 /** @param {string[]} args */
 function pointerListType(args) {
     const elem = splitType(args.slice(0, 1).join());
-    return elem.prefix.includes("p") ? classArrayType(ptrListTypes, elem.base) : undefined;
+    return elem.prefix.includes("p") ? classArrayType(ptrListTypes, elem.base) : null;
 }
 
 /** @param {string[]} args */
 function sharedPtrVectorType(args) {
     const elem = splitTemplate(splitType(args.slice(0, 1).join()).base);
-    return elem.name === "std::shared_ptr" ? classArrayType(sharedPtrTypes, elem.args[0]) : undefined;
+    return elem.name === "std::shared_ptr" ? classArrayType(sharedPtrTypes, elem.args[0]) : null;
 }
 
 /** Containers of pointers, converted by OPENSHOT_NODE_SHARED_PTR and OPENSHOT_NODE_PTR_LIST */
@@ -505,17 +505,17 @@ const POINTER_CONTAINERS = new Map([
     ["std::vector", sharedPtrVectorType],
 ]);
 
-/** @param {string} t @returns {string|undefined} */
+/** @param {string} t @returns {string|null|undefined} */
 function elementType(t) {
     const r = tsType(t);
-    return r === OPAQUE ? undefined : r;
+    return r === OPAQUE ? null : r;
 }
 
 /** @param {string[]} args */
 function nativeSequenceType(args) {
     const [e] = args.slice(0, 1).map(elementType);
     if (!e) {
-        return undefined;
+        return null;
     }
     return /[ |]/.test(e) ? `Array<${e}>` : `${e}[]`;
 }
@@ -523,17 +523,17 @@ function nativeSequenceType(args) {
 /** @param {string[]} args */
 function nativePairType(args) {
     const [a, b] = args.map(elementType);
-    return a && b ? `[${a}, ${b}]` : undefined;
+    return a && b ? `[${a}, ${b}]` : null;
 }
 
 /** @param {string[]} args */
 function nativeMapType(args) {
     const [key, value] = args;
-    if (value === undefined || canonical(key) !== "std::string") {
-        return undefined;
+    if (args.length < 2 || canonical(key) !== "std::string") {
+        return null;
     }
     const v = elementType(value);
-    return v ? `Record<string, ${v}>` : undefined;
+    return v ? `Record<string, ${v}>` : null;
 }
 
 /** Containers converted to plain JS values by OPENSHOT_NODE_NATIVE */
@@ -545,7 +545,7 @@ const NATIVE_CONTAINERS = new Map([
 ]);
 
 /** TS type for value containers converted by OPENSHOT_NODE_NATIVE.
- * @param {string} name @param {string[]} args @returns {string|undefined} */
+ * @param {string} name @param {string[]} args @returns {string|null|undefined} */
 function nativeType(name, args) {
     return NATIVE_CONTAINERS.get(name)?.(args);
 }
@@ -587,7 +587,7 @@ function paramName(p, i) {
 function paramList(parms) {
     const visible = parms.filter((p) => p.type !== "v(...)" && p.type !== "void");
     // compactdefaultargs: a parameter is optional when it and all following ones have defaults
-    const firstOptional = visible.findLastIndex((p) => p.value === undefined) + 1;
+    const firstOptional = visible.findLastIndex((p) => !Object.hasOwn(p, "value")) + 1;
     const used = new Set();
     return visible.map((p, i) => {
         let name = paramName(p, i);
@@ -644,7 +644,7 @@ function templateKind(cls) {
     if (name === "std::map") {
         return { kind: "map", key: tsType(args[0]), value: tsType(args[1]) };
     }
-    return undefined;
+    return null;
 }
 
 const lines = [];
@@ -747,18 +747,16 @@ function mergeOverloads(info, name, own, prev) {
     return [...own, ...hidden.map((o) => hideOverload(info, name, prev.owner, o))];
 }
 
-/** @param {ClassInfo} info @returns {Map<string, {owner: string, overloads: Overload[]}>} */
-function inheritedMethods(info) {
-    const baseInfo = info.base ? infos.get(info.base.attrs.sym_name) : undefined;
-    return baseInfo ? effective(baseInfo) : new Map();
-}
+/** @param {ClassInfo} info */
+const baseInfoOf = (info) => infos.get(info.base?.attrs.sym_name ?? "");
 
 /** @param {ClassInfo} info @returns {Map<string, {owner: string, overloads: Overload[]}>} */
 function effective(info) {
     if (info.effective) {
         return info.effective;
     }
-    const inherited = inheritedMethods(info);
+    const baseInfo = baseInfoOf(info);
+    const inherited = baseInfo ? effective(baseInfo) : new Map();
     const eff = new Map(inherited);
     for (const [name, own] of info.methods) {
         eff.set(name, { owner: info.js, overloads: mergeOverloads(info, name, own, inherited.get(name)) });
