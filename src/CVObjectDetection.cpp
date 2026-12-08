@@ -159,9 +159,14 @@ CVObjectMaskData TransformMaskToBox(
 
     const double xScale = targetMaskBox.width / sourceMaskBox.width;
     const double yScale = targetMaskBox.height / sourceMaskBox.height;
-    cv::Mat transform = (cv::Mat_<double>(2, 3) <<
-        xScale, 0.0, targetMaskBox.x - xScale * sourceMaskBox.x,
-        0.0, yScale, targetMaskBox.y - yScale * sourceMaskBox.y);
+    // OpenCV 5 no longer provides the Mat_ comma initializer.
+    cv::Mat transform(2, 3, CV_64F);
+    transform.at<double>(0, 0) = xScale;
+    transform.at<double>(0, 1) = 0.0;
+    transform.at<double>(0, 2) = targetMaskBox.x - xScale * sourceMaskBox.x;
+    transform.at<double>(1, 0) = 0.0;
+    transform.at<double>(1, 1) = yScale;
+    transform.at<double>(1, 2) = targetMaskBox.y - yScale * sourceMaskBox.y;
 
     cv::Mat source = DecodeBinaryMaskRLE(sourceMask);
     cv::Mat transformed;

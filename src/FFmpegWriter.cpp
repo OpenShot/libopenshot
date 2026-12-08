@@ -2847,19 +2847,27 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 	}
 #endif
 
-	// Point persistent_src_frame->data to RGBA pixels
-	const uchar* pixels = frame->GetPixels();
+	// Retain the actual image while scaling. Reader preview bounds can change
+	// between frames (including during Optimize), so neither dimensions nor
+	// row stride can be cached from the first frame.
+	const auto image = frame->GetImage();
+	if (!image || image->isNull())
+		throw ErrorEncodingVideo("Invalid source image", -1);
+	src_w = image->width();
+	src_h = image->height();
+	const bool source_size_changed = !persistent_src_frame ||
+		persistent_src_frame->width != src_w || persistent_src_frame->height != src_h;
 	if (!persistent_src_frame) {
 		persistent_src_frame = av_frame_alloc();
 		if (!persistent_src_frame)
 			throw OutOfMemory("Could not allocate persistent_src_frame", path);
 		persistent_src_frame->format      = AV_PIX_FMT_RGBA;
-		persistent_src_frame->width       = src_w;
-		persistent_src_frame->height      = src_h;
-		persistent_src_frame->linesize[0] = src_w * 4;
 	}
+	persistent_src_frame->width = src_w;
+	persistent_src_frame->height = src_h;
+	persistent_src_frame->linesize[0] = image->bytesPerLine();
 	persistent_src_frame->data[0] = const_cast<uint8_t*>(
-		reinterpret_cast<const uint8_t*>(pixels)
+		reinterpret_cast<const uint8_t*>(image->constBits())
 	);
 
 	// Prepare persistent_dst_frame + buffer on first use
@@ -2902,8 +2910,10 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 		);
 	}
 
-	// Initialize SwsContext (RGBA → dst_fmt) on first use
-	if (!img_convert_ctx) {
+	// Recreate the converter when a reader supplies a different source size.
+	if (!img_convert_ctx || source_size_changed) {
+		sws_freeContext(img_convert_ctx);
+		img_convert_ctx = nullptr;
 		int flags = SWS_FAST_BILINEAR;
 		if (openshot::Settings::Instance()->HIGH_QUALITY_SCALING) {
 			flags = SWS_BICUBIC;
@@ -2931,7 +2941,7 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 	}
 
 	// Scale RGBA → dst_fmt into persistent_dst_buffer
-	sws_scale(
+	const int scaled_rows = sws_scale(
 		img_convert_ctx,
 		persistent_src_frame->data,
 		persistent_src_frame->linesize,
@@ -2939,6 +2949,8 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 		persistent_dst_frame->data,
 		persistent_dst_frame->linesize
 	);
+	if (scaled_rows < 0)
+		throw ErrorEncodingVideo("Could not scale source image", scaled_rows);
 
 	// Allocate a new AVFrame + buffer, then copy scaled data into it
 	int bytes_final = 0;

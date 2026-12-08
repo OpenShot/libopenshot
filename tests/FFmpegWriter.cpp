@@ -14,6 +14,7 @@
 #include <memory>
 #include <fstream>
 #include <QTemporaryDir>
+#include <QPainter>
 
 #include "openshot_catch.h"
 
@@ -43,6 +44,50 @@ AVStream* first_video_stream(AVFormatContext* format_context)
 	}
 	return nullptr;
 }
+}
+
+TEST_CASE("Writer accepts changing input dimensions and row strides",
+          "[libopenshot][ffmpegwriter][dimensions]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const std::string path = directory.filePath("dimensions.avi").toStdString();
+	FFmpegWriter writer(path);
+	writer.SetVideoOptions(true, "rawvideo", Fraction(30, 1), 320, 180,
+	                       Fraction(1, 1), false, false, 1000000);
+	writer.Open();
+	// Shrink, grow, and change only the stride. A padded external QImage
+	// catches assumptions that every RGBA row is width * 4 bytes long.
+	std::vector<std::vector<unsigned char>> buffers;
+	buffers.reserve(4);
+	const std::vector<std::pair<int, int>> sizes = {{640, 360}, {160, 90}, {800, 450}, {800, 450}};
+	for (size_t index = 0; index < sizes.size(); ++index) {
+		const int width = sizes[index].first, height = sizes[index].second;
+		const int stride = width * 4 + (index == 3 ? 64 : 0);
+		buffers.emplace_back(stride * height);
+		auto image = std::make_shared<QImage>(buffers.back().data(), width, height, stride, QImage::Format_RGBA8888);
+		image->fill(index % 2 ? Qt::blue : Qt::red);
+		if (index == 3) {
+			QPainter painter(image.get());
+			painter.fillRect(0, 0, width, height / 2, Qt::red);
+		}
+		auto frame = std::make_shared<Frame>(index + 1, width, height, "black");
+		frame->AddImage(image);
+		writer.WriteFrame(frame);
+	}
+	writer.Close();
+	FFmpegReader reader(path);
+	reader.Open();
+	for (int number = 1; number <= 4; ++number) {
+		auto frame = reader.GetFrame(number);
+		REQUIRE(frame->GetWidth() == 320);
+		REQUIRE(frame->GetHeight() == 180);
+		const auto* pixel = frame->GetPixels(91) + 4 * 160;
+		CHECK(pixel[0] == Approx(number % 2 ? 255 : 0).margin(10));
+		CHECK(pixel[1] < 10);
+		CHECK(pixel[2] == Approx(number % 2 ? 0 : 255).margin(10));
+	}
+	reader.Close();
 }
 
 TEST_CASE("Hardware encoder uploads preserve surface format",

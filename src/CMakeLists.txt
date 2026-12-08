@@ -192,6 +192,11 @@ target_include_directories(openshot SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/thirdp
 if(ENABLE_GPU_FRAME)
   target_compile_definitions(openshot PUBLIC OPENSHOT_ENABLE_GPU_FRAME=1)
 endif()
+if(ENABLE_INTEL_VULKAN_WORKAROUNDS)
+  target_compile_definitions(openshot PRIVATE OPENSHOT_INTEL_VULKAN_WORKAROUNDS_DEFAULT=1)
+else()
+  target_compile_definitions(openshot PRIVATE OPENSHOT_INTEL_VULKAN_WORKAROUNDS_DEFAULT=0)
+endif()
 
 target_sources(openshot PRIVATE
   ${OPENSHOT_SOURCES}
@@ -244,7 +249,7 @@ add_feature_info("Wayland screen capture" OPENSHOT_WAYLAND_CAPTURE "Use the opti
 # Find JUCE-based openshot Audio libraries
 if(NOT TARGET OpenShot::Audio)
   # Only load if necessary (not for integrated builds)
-  find_package(OpenShotAudio 1.1.0 REQUIRED)
+  find_package(OpenShotAudio 1.2.0 REQUIRED)
 endif()
 target_link_libraries(openshot PUBLIC OpenShot::Audio)
 
@@ -463,6 +468,7 @@ if(ENABLE_GPU_FRAME)
     target_link_libraries(openshot PRIVATE "-framework Foundation" "-framework CoreFoundation" objc "-framework Metal" "-framework CoreVideo" "-framework IOSurface" "-framework OpenGL")
   else()
     target_sources(openshot PRIVATE Qt/VulkanOpenGLPresenter.cpp Qt/VulkanOpenGLPresenter.h)
+    target_sources(openshot PRIVATE VulkanDecodeTrace.cpp VulkanDecodeTrace.h)
   endif()
   find_package(Vulkan REQUIRED)
   find_program(GLSLANG_VALIDATOR glslangValidator)

@@ -52,6 +52,29 @@ void AvCheck(int r, const char* operation) {
 }
 struct FrameDelete { void operator()(AVFrame* f) const { av_frame_free(&f); } };
 using FramePtr=std::unique_ptr<AVFrame,FrameDelete>;
+// Only queried on an allocation failure. Distinguish memory pressure from an
+// unsupported/failed allocation without assuming FFmpeg's ENOMEM means full VRAM.
+#ifndef __APPLE__
+void AppendMemoryBudget(std::ostream& detail,VkPhysicalDevice device) {
+    uint32_t count=0;
+    if(vkEnumerateDeviceExtensionProperties(device,nullptr,&count,nullptr)!=VK_SUCCESS) return;
+    std::vector<VkExtensionProperties> extensions(count);
+    if(vkEnumerateDeviceExtensionProperties(device,nullptr,&count,extensions.data())!=VK_SUCCESS) return;
+    const bool supported=std::any_of(extensions.begin(),extensions.end(),[](const auto& extension){
+        return std::strcmp(extension.extensionName,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)==0;
+    });
+    if(!supported){detail << ", memory_budget=unavailable";return;}
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,&budget};
+    vkGetPhysicalDeviceMemoryProperties2(device,&memory);
+    constexpr VkDeviceSize mib=1024*1024;
+    for(uint32_t i=0;i<memory.memoryProperties.memoryHeapCount;++i){
+        if(!(memory.memoryProperties.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        detail << ", heap" << i << "_usage=" << budget.heapUsage[i]/mib
+               << "MiB, heap" << i << "_budget=" << budget.heapBudget[i]/mib << "MiB";
+    }
+}
+#endif
 // Submissions in flight per pipeline before Render waits for the oldest one.
 constexpr int kSlots=4;
 // Output pools are shared by every thread so ReleaseVulkanMemory() can drop them.
@@ -422,7 +445,9 @@ public:
                        << ", format=" << (encode_nv12?"NV12":"RGBA")
                        << ", usage=0x" << std::hex << vc->usage
                        << ", image_flags=0x" << vc->img_flags << std::dec
-                       << ", tiling=" << vc->tiling << ']';
+                       << ", tiling=" << vc->tiling;
+                AppendMemoryBudget(detail,vkcontext->phys_dev);
+                detail << ']';
                 operation=detail.str();
             }
             av_buffer_unref(&pool);
@@ -1060,7 +1085,7 @@ std::shared_ptr<const FrameImage> PaintVulkanCommands(std::shared_ptr<const Fram
 std::shared_ptr<const FrameImage> PaintVulkanPath(std::shared_ptr<const FrameImage> source,const QPainterPath& path,const QColor& color,double flatness) {
     if(path.isEmpty() || color.alpha()==0) return source;
     const QRect clip(0,0,source->GetWidth(),source->GetHeight());
-    if(!path.controlPointRect().toRect().intersects(clip)) return source;
+    if(!path.controlPointRect().toAlignedRect().intersects(clip)) return source;
     const auto edges=VulkanPathEdges(path,source->GetWidth(),source->GetHeight(),flatness);
     const auto bounds=path.boundingRect().adjusted(-1,-1,1,1);
     EffectParameters effect{57,{float(color.red()),float(color.green()),float(color.blue()),float(color.alpha()),
