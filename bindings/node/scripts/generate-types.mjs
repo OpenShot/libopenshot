@@ -209,6 +209,18 @@ const isIgnored = (n) => n.attrs.feature_ignore === "1";
 
 /** @typedef {(c: XNode, ns: string, inClass: boolean) => void} Collector */
 
+/** Collector for each tag, filled in below. Other tags are skipped, including
+ * "template": %template instantiations appear as sibling class nodes.
+ * @type {Map<string, Collector>} */
+const COLLECTORS = new Map();
+
+/** @type {Collector} */
+function collect(n, ns, inClass) {
+    for (const c of n.children) {
+        COLLECTORS.get(c.tag)?.(c, ns, inClass);
+    }
+}
+
 /** @type {Collector} */
 function collectNamespace(c, ns) {
     collect(c, ns ? `${ns}::${c.attrs.name}` : c.attrs.name, false);
@@ -298,29 +310,15 @@ function collectTypemap(c) {
     }
 }
 
-/** Collector for each tag. Others are skipped, including "template": %template
- * instantiations appear as sibling class nodes.
- * @type {Map<string, Collector>} */
-const COLLECTORS = new Map([
-    ["namespace", collectNamespace],
-    ["include", collect],
-    ["extend", collect],
-    ["insert", collect],
-    ["module", collect],
-    ["top", collect],
-    ["class", collectClass],
-    ["enum", collectEnum],
-    ["cdecl", collectDeclaration],
-    ["constant", collectConstant],
-    ["typemap", collectTypemap],
-]);
-
-/** @type {Collector} */
-function collect(n, ns, inClass) {
-    for (const c of n.children) {
-        COLLECTORS.get(c.tag)?.(c, ns, inClass);
-    }
+COLLECTORS.set("namespace", collectNamespace);
+for (const tag of ["include", "extend", "insert", "module", "top"]) {
+    COLLECTORS.set(tag, collect);
 }
+COLLECTORS.set("class", collectClass);
+COLLECTORS.set("enum", collectEnum);
+COLLECTORS.set("cdecl", collectDeclaration);
+COLLECTORS.set("constant", collectConstant);
+COLLECTORS.set("typemap", collectTypemap);
 collect(root, "", false);
 
 /* ------------------------------------------------------------------------
@@ -340,10 +338,17 @@ function resolveTypedef(name, seen = new Set()) {
 /** @param {XNode|undefined} c */
 const isWrapped = (c) => Boolean(c && classesByJs.has(c.attrs.sym_name));
 
-/** Find a wrapped class for a C++ name (qualified or not). @param {string} name */
-function findClass(name) {
-    const candidates = [name, `openshot::${name}`, resolveTypedef(name)];
-    return candidates.map((cand) => classesByCpp.get(cand)).find(isWrapped) ?? findCanonicalClass(name);
+/** Canonical form of a type for comparisons. @param {string} t @returns {string} */
+function canonical(t) {
+    const { prefix, base } = splitType(t);
+    const { name, args } = splitTemplate(base);
+    let n = resolveTypedef(name).replace(/^openshot::/, "");
+    if (n === "string") {
+        n = "std::string";
+    }
+    // drop std::less<..> / std::allocator<..> defaults
+    const a = args.filter((x) => !/^std::(less|allocator)</.test(x)).map(canonical);
+    return prefix.join(".") + (prefix.length ? "." : "") + n + (a.length ? `<(${a.join(",")})>` : "");
 }
 
 /** Template instantiation names may differ in spacing/qualification. @param {string} name */
@@ -357,17 +362,10 @@ function findCanonicalClass(name) {
     return null;
 }
 
-/** Canonical form of a type for comparisons. @param {string} t @returns {string} */
-function canonical(t) {
-    const { prefix, base } = splitType(t);
-    const { name, args } = splitTemplate(base);
-    let n = resolveTypedef(name).replace(/^openshot::/, "");
-    if (n === "string") {
-        n = "std::string";
-    }
-    // drop std::less<..> / std::allocator<..> defaults
-    const a = args.filter((x) => !/^std::(less|allocator)</.test(x)).map(canonical);
-    return prefix.join(".") + (prefix.length ? "." : "") + n + (a.length ? `<(${a.join(",")})>` : "");
+/** Find a wrapped class for a C++ name (qualified or not). @param {string} name */
+function findClass(name) {
+    const candidates = [name, `openshot::${name}`, resolveTypedef(name)];
+    return candidates.map((cand) => classesByCpp.get(cand)).find(isWrapped) ?? findCanonicalClass(name);
 }
 
 /** Is this an enum type? @param {string} name */
@@ -405,60 +403,6 @@ function parseType(t) {
         // arrays, functions and member pointers
         isOpaque: prefix.some((e) => /^[afm]\(/.test(e)),
     };
-}
-
-/**
- * Map a SWIG type to a TypeScript type.
- * @param {string} t SWIG type string
- * @returns {string}
- */
-function tsType(t) {
-    const type = parseType(t);
-    if (type.isOpaque || type.pointers > 1) {
-        return OPAQUE;
-    }
-    return type.pointers === 1 ? pointerType(type) : valueType(type);
-}
-
-/** A value, or a reference to one. @param {ParsedType} type */
-function valueType(type) {
-    const plain = VALUE_TYPES.get(type.name);
-    if (plain) {
-        return plain;
-    }
-    if (isEnum(type.name)) {
-        return enumTypeName(type.name);
-    }
-    return POINTER_CONTAINERS.get(type.name)?.(type.args) ?? classOrContainerType(type);
-}
-
-/** A single pointer, or a reference to one. @param {ParsedType} type */
-function pointerType(type) {
-    if (type.name === "char") {
-        return "string";
-    }
-    const cls = findClass(type.base);
-    return cls ? classPointerType(cls, type.isRef) : otherPointerType(type);
-}
-
-/** @param {XNode} cls @param {boolean} isRef */
-function classPointerType(cls, isRef) {
-    return isRef ? cls.attrs.sym_name : `${cls.attrs.sym_name} | null`;
-}
-
-/** @param {ParsedType} type */
-function otherPointerType(type) {
-    if (type.isRef && type.name !== "void") {
-        return tsType(type.base);
-    }
-    // e.g. a pointer to a natively converted container (member variable)
-    return nativeType(type.name, type.args) ?? OPAQUE;
-}
-
-/** Wrapped template instantiations (e.g. CoordinateVector) take priority. @param {ParsedType} type */
-function classOrContainerType(type) {
-    const cls = findClass(type.base);
-    return cls ? cls.attrs.sym_name : nativeType(type.name, type.args) ?? OPAQUE;
 }
 
 /** @param {Set<string>} types @param {string} t */
@@ -505,6 +449,84 @@ const POINTER_CONTAINERS = new Map([
     ["std::vector", sharedPtrVectorType],
 ]);
 
+/** @typedef {(args: string[]) => string|null} ContainerType */
+
+/** Containers converted to plain JS values by OPENSHOT_NODE_NATIVE, filled in below
+ * @type {Map<string, ContainerType>} */
+const NATIVE_CONTAINERS = new Map();
+
+/** TS type for value containers converted by OPENSHOT_NODE_NATIVE.
+ * @param {string} name @param {string[]} args @returns {string|null|undefined} */
+function nativeType(name, args) {
+    return NATIVE_CONTAINERS.get(name)?.(args);
+}
+
+/** Wrapped template instantiations (e.g. CoordinateVector) take priority. @param {ParsedType} type */
+function classOrContainerType(type) {
+    const cls = findClass(type.base);
+    return cls ? cls.attrs.sym_name : nativeType(type.name, type.args) ?? OPAQUE;
+}
+
+/** @type {Map<string,string>} */
+const enumAliases = new Map();
+/** @param {string} name */
+function enumTypeName(name) {
+    const short = name.split("::").pop() ?? name;
+    if (!/^[A-Za-z_]\w*$/.test(short) || classesByJs.has(short)) {
+        return "number";
+    }
+    enumAliases.set(short, name);
+    return short;
+}
+
+/** A value, or a reference to one. @param {ParsedType} type */
+function valueType(type) {
+    const plain = VALUE_TYPES.get(type.name);
+    if (plain) {
+        return plain;
+    }
+    if (isEnum(type.name)) {
+        return enumTypeName(type.name);
+    }
+    return POINTER_CONTAINERS.get(type.name)?.(type.args) ?? classOrContainerType(type);
+}
+
+/** @param {XNode} cls @param {boolean} isRef */
+function classPointerType(cls, isRef) {
+    return isRef ? cls.attrs.sym_name : `${cls.attrs.sym_name} | null`;
+}
+
+/** @param {ParsedType} type */
+function otherPointerType(type) {
+    if (type.isRef && type.name !== "void") {
+        return valueType(parseType(type.base));
+    }
+    // e.g. a pointer to a natively converted container (member variable)
+    return nativeType(type.name, type.args) ?? OPAQUE;
+}
+
+/** A single pointer, or a reference to one. @param {ParsedType} type */
+function pointerType(type) {
+    if (type.name === "char") {
+        return "string";
+    }
+    const cls = findClass(type.base);
+    return cls ? classPointerType(cls, type.isRef) : otherPointerType(type);
+}
+
+/**
+ * Map a SWIG type to a TypeScript type.
+ * @param {string} t SWIG type string
+ * @returns {string}
+ */
+function tsType(t) {
+    const type = parseType(t);
+    if (type.isOpaque || type.pointers > 1) {
+        return OPAQUE;
+    }
+    return type.pointers === 1 ? pointerType(type) : valueType(type);
+}
+
 /** @param {string} t @returns {string|null|undefined} */
 function elementType(t) {
     const r = tsType(t);
@@ -536,31 +558,10 @@ function nativeMapType(args) {
     return v ? `Record<string, ${v}>` : null;
 }
 
-/** Containers converted to plain JS values by OPENSHOT_NODE_NATIVE */
-const NATIVE_CONTAINERS = new Map([
-    ["std::vector", nativeSequenceType],
-    ["std::list", nativeSequenceType],
-    ["std::pair", nativePairType],
-    ["std::map", nativeMapType],
-]);
-
-/** TS type for value containers converted by OPENSHOT_NODE_NATIVE.
- * @param {string} name @param {string[]} args @returns {string|null|undefined} */
-function nativeType(name, args) {
-    return NATIVE_CONTAINERS.get(name)?.(args);
-}
-
-/** @type {Map<string,string>} */
-const enumAliases = new Map();
-/** @param {string} name */
-function enumTypeName(name) {
-    const short = name.split("::").pop() ?? name;
-    if (!/^[A-Za-z_]\w*$/.test(short) || classesByJs.has(short)) {
-        return "number";
-    }
-    enumAliases.set(short, name);
-    return short;
-}
+NATIVE_CONTAINERS.set("std::vector", nativeSequenceType);
+NATIVE_CONTAINERS.set("std::list", nativeSequenceType);
+NATIVE_CONTAINERS.set("std::pair", nativePairType);
+NATIVE_CONTAINERS.set("std::map", nativeMapType);
 
 /* ------------------------------------------------------------------------
  * Emit
@@ -647,6 +648,7 @@ function templateKind(cls) {
     return null;
 }
 
+/** @type {string[]} */
 const lines = [];
 const emit = (/** @type {string} */ s = "") => lines.push(s);
 
@@ -669,7 +671,7 @@ emit("");
 
 /**
  * @typedef {{sig: string, key: string, hiddenFrom?: string}} Overload
- * @typedef {{js: string, cls: XNode, base?: XNode, inst: string[], stat: string[], ctors: string[],
+ * @typedef {{js: string, cls: XNode, base?: XNode|null, inst: string[], stat: string[], ctors: string[],
  *            methods: Map<string, Overload[]>, effective?: Map<string, {owner: string, overloads: Overload[]}>}} ClassInfo
  */
 
@@ -768,6 +770,11 @@ for (const info of infos.values()) {
     effective(info);
 }
 
+/** @param {string[]} arr */
+function dedupe(arr) {
+    return [...new Set(arr)];
+}
+
 const classBlocks = [];
 for (const info of infos.values()) {
     const { js, cls, base } = info;
@@ -802,11 +809,6 @@ for (const info of infos.values()) {
     }
     block.push("");
     classBlocks.push(block.join("\n"));
-}
-
-/** @param {string[]} arr */
-function dedupe(arr) {
-    return [...new Set(arr)];
 }
 
 // Globals: functions, variables, constants, enum values
