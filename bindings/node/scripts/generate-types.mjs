@@ -35,7 +35,7 @@ if (!xmlPath || !outPath) {
 
 /** @typedef {{tag: string, attrs: Record<string, string>, children: XNode[], parms: Record<string,string>[], bases: string[], parent?: XNode}} XNode */
 
-const XML_ENTITIES = new Map([["lt", "<"], ["gt", ">"], ["amp", "&"], ["quot", '"'], ["apos", "'"]]);
+const XML_ENTITIES = new Map([["lt", "<"], ["gt", ">"], ["amp", "&"], ["quot", "\""], ["apos", "'"]]);
 
 /** Decode a character reference such as "#65" or "#x41". @param {string} ref */
 function decodeCharRef(ref) {
@@ -664,7 +664,7 @@ emit("// SPDX-License-Identifier: LGPL-3.0-or-later");
 // REUSE-IgnoreEnd
 emit("/* eslint-disable */");
 emit(`import { native } from ${JSON.stringify(loaderPath)};`);
-emit('import { makeMapIterable, makeVectorIterable } from "./iterable";');
+emit("import { makeMapIterable, makeVectorIterable } from \"./iterable\";");
 emit("");
 emit("const n: any = native;");
 emit("");
