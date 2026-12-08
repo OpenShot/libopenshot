@@ -197,7 +197,7 @@ const classesByJs = new Map();
 const typedefs = new Map();
 /** @type {Set<string>} */
 const enumNames = new Set();
-/** @type {XNode[]} */
+/** @type {{name: string, node: XNode}[]} JS name and declaration */
 const globals = [];
 /** shared_ptr element types handled by OPENSHOT_NODE_SHARED_PTR */
 const sharedPtrTypes = new Set();
@@ -242,13 +242,11 @@ function collectClass(c, ns, inClass) {
     }
 }
 
-/** @param {XNode} en @param {XNode} item */
-function collectEnumItem(en, item) {
+/** JS name of an enum item. @param {XNode} en @param {XNode} item */
+function enumItemName(en, item) {
     // enum class items are exported as <Enum>_<Item> (as in Python)
-    if (en.attrs.scopedenum && item.attrs.sym_name && en.attrs.sym_name) {
-        item.attrs.sym_name = `${en.attrs.sym_name}_${item.attrs.sym_name}`;
-    }
-    globals.push(item);
+    const isPrefixed = en.attrs.scopedenum && item.attrs.sym_name && en.attrs.sym_name;
+    return isPrefixed ? `${en.attrs.sym_name}_${item.attrs.sym_name}` : item.attrs.sym_name;
 }
 
 /** @type {Collector} */
@@ -257,7 +255,8 @@ function collectEnum(c, ns, inClass) {
         enumNames.add(qualify(c, ns)).add(c.attrs.name);
     }
     if (!inClass) {
-        c.children.filter((item) => item.tag === "enumitem").forEach((item) => collectEnumItem(c, item));
+        const items = c.children.filter((item) => item.tag === "enumitem");
+        globals.push(...items.map((item) => ({ name: enumItemName(c, item), node: item })));
     }
 }
 
@@ -267,14 +266,14 @@ function collectDeclaration(c, ns, inClass) {
         typedefs.set(qualify(c, ns), c.attrs.type);
         typedefs.set(c.attrs.name, c.attrs.type);
     } else if (!inClass && !c.attrs.ismember) {
-        globals.push(c);
+        globals.push({ name: c.attrs.sym_name, node: c });
     }
 }
 
 /** @type {Collector} */
 function collectConstant(c, _ns, inClass) {
     if (!inClass) {
-        globals.push(c);
+        globals.push({ name: c.attrs.sym_name, node: c });
     }
 }
 
@@ -821,8 +820,7 @@ function dedupe(arr) {
 // Globals: functions, variables, constants, enum values
 const fnOverloads = new Map();
 const consts = [];
-for (const g of globals) {
-    const name = g.attrs.sym_name;
+for (const { name, node: g } of globals) {
     if (!name || isIgnored(g) || !g.attrs.wrap_name) {
         continue;
     }
