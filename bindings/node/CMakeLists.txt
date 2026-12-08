@@ -191,10 +191,10 @@ else()
     COMMAND ${CMAKE_COMMAND} -E make_directory "${NODE_PACKAGE_DIR}/src" "${NODE_PACKAGE_DIR}/test"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ts_sources} "${NODE_PACKAGE_DIR}/src/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ts_tests} "${NODE_PACKAGE_DIR}/test/"
-    # Typed module generated from the SWIG parse tree
+    # Typed module generated from the SWIG parse tree: the script reads
+    # ../openshot.xml and writes src/openshot.ts, relative to NODE_PACKAGE_DIR
     COMMAND ${NODE_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate-types.mjs"
-      "${NODE_SWIG_XML}" "${_ts_generated}"
     # Compile package and tests (dist/src, dist/test)
     COMMAND ${NODE_EXECUTABLE} "${_tsc}" -p "${NODE_PACKAGE_DIR}/tsconfig.json"
     DEPENDS

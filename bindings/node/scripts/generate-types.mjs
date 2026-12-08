@@ -14,20 +14,14 @@
  *   export interface FooConstructor { new (...): Foo; readonly prototype: Foo; ...statics... }
  *   export const Foo: FooConstructor = native.Foo;
  *
- * Usage: node generate-types.mjs <openshot.xml> <out.ts> [loader import path]
+ * Usage: node generate-types.mjs, from the package folder in the CMake build
+ *        tree. Reads ../openshot.xml and writes src/openshot.ts.
  *
  * Copyright (c) 2008-2026 OpenShot Studios, LLC
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-
-const [, , xmlPath, outPath, loaderPath = "./loader"] = process.argv;
-if (!xmlPath || !outPath) {
-    process.stderr.write("usage: generate-types.mjs <openshot.xml> <out.ts> [loader import path]\n");
-    process.exit(2);
-}
+import { readFileSync, writeFileSync } from "node:fs";
 
 /* ------------------------------------------------------------------------
  * Minimal parser for SWIG's XML (regular structure, quoted attributes)
@@ -186,7 +180,7 @@ const NUMBER_TYPES = [
  * Collect declarations
  * ---------------------------------------------------------------------- */
 
-const xml = readFileSync(xmlPath, "utf8");
+const xml = readFileSync("../openshot.xml", "utf8");
 const root = parseXml(xml);
 
 /** @type {Map<string, XNode>} C++ qualified name -> class node */
@@ -662,7 +656,7 @@ emit("// Do not edit: changes are overwritten when the bindings are rebuilt.");
 emit("// SPDX-License-Identifier: LGPL-3.0-or-later");
 // REUSE-IgnoreEnd
 emit("/* eslint-disable */");
-emit(`import { native } from ${JSON.stringify(loaderPath)};`);
+emit("import { native } from \"./loader\";");
 emit("import { makeMapIterable, makeVectorIterable } from \"./iterable\";");
 emit("");
 emit("const n: any = native;");
@@ -866,6 +860,6 @@ for (const c of consts) {
     emit(`export const ${c.name}: ${c.type} = n.${c.name};`);
 }
 emit("");
-mkdirSync(dirname(outPath), { recursive: true });
-writeFileSync(outPath, lines.join("\n"));
-process.stdout.write(`generate-types: ${classesByJs.size} classes, ${fnOverloads.size} functions, ${seenConst.size} constants -> ${outPath}\n`);
+writeFileSync("src/openshot.ts", lines.join("\n"));
+process.stdout.write(`generate-types: ${classesByJs.size} classes, ${fnOverloads.size} functions, ` +
+    `${seenConst.size} constants -> src/openshot.ts\n`);
