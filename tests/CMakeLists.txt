@@ -43,6 +43,8 @@ set(OPENSHOT_TESTS
   AudioReaderSource
   AudioPlaybackThread
   AnimatedCurve
+  QtJsonCompatibility
+  ChunkReaderJson
   AudioWaveformer
   CameraCaptureReader
   CacheDisk
@@ -192,6 +194,18 @@ foreach(tname ${OPENSHOT_TESTS})
     find_package(Qt${presentation_qt_major} REQUIRED COMPONENTS Core)
     target_link_libraries(openshot-${tname}-test Qt${presentation_qt_major}::Core)
     set_target_properties(openshot-${tname}-test PROPERTIES AUTOMOC ON)
+  endif()
+
+  if(tname STREQUAL "QtJsonCompatibility")
+    target_sources(openshot-${tname}-test PRIVATE
+      "${PROJECT_SOURCE_DIR}/src/QtJsonAdapter.cpp"
+    )
+    if(TARGET Qt6::Core)
+      target_link_libraries(openshot-${tname}-test Qt6::Core)
+    else()
+      find_package(Qt5 REQUIRED COMPONENTS Core)
+      target_link_libraries(openshot-${tname}-test Qt5::Core)
+    endif()
   endif()
 
   set(test_properties
