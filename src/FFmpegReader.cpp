@@ -18,6 +18,9 @@
 #include <chrono>	// for std::chrono::milliseconds
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <iterator>
+#include <vector>
 #include <sstream>
 #include <unistd.h>
 
@@ -264,6 +267,155 @@ int FFmpegReader::IsHardwareDecodeSupported(int codecid)
 }
 #endif // USE_HW_ACCEL
 
+namespace {
+
+// Reads the bit fields of one H.264 parameter set.
+class H264BitReader {
+public:
+	// Drops the NAL header byte and the emulation prevention bytes (00 00 03).
+	H264BitReader(const uint8_t* nal, size_t size) {
+		for (size_t i = 1; i < size; ++i) {
+			if (i >= 3 && nal[i] == 3 && nal[i - 1] == 0 && nal[i - 2] == 0)
+				continue;
+			data.push_back(nal[i]);
+		}
+	}
+	uint32_t Bits(int count) {
+		uint32_t value = 0;
+		while (count-- > 0) {
+			if (position >= data.size() * 8) {
+				valid = false;
+				return 0;
+			}
+			value = (value << 1) | ((data[position / 8] >> (7 - position % 8)) & 1);
+			++position;
+		}
+		return value;
+	}
+	uint32_t UnsignedGolomb() {
+		int zeros = 0;
+		while (valid && Bits(1) == 0) {
+			if (++zeros > 31) {
+				valid = false;
+				return 0;
+			}
+		}
+		return valid ? ((1u << zeros) - 1 + Bits(zeros)) : 0;
+	}
+	void SkipGolomb() { UnsignedGolomb(); }
+	// True while fields remain before the final stop bit.
+	bool MoreData() const {
+		size_t last = data.size() * 8;
+		while (last > 0 && !((data[(last - 1) / 8] >> (7 - (last - 1) % 8)) & 1))
+			--last;
+		return last > 0 && position < last - 1;
+	}
+	bool valid = true;
+private:
+	std::vector<uint8_t> data;
+	size_t position = 0;
+};
+
+bool H264SpsHasScalingMatrix(const uint8_t* nal, size_t size) {
+	H264BitReader bits(nal, size);
+	const uint32_t profile = bits.Bits(8);
+	bits.Bits(16);			// constraint flags, level
+	bits.SkipGolomb();		// seq_parameter_set_id
+	// Only the High family of profiles can carry scaling matrices.
+	static const uint32_t high_profiles[] = {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135};
+	if (std::find(std::begin(high_profiles), std::end(high_profiles), profile) == std::end(high_profiles))
+		return false;
+	if (bits.UnsignedGolomb() == 3)	// chroma_format_idc
+		bits.Bits(1);				// separate_colour_plane_flag
+	bits.SkipGolomb();		// bit_depth_luma_minus8
+	bits.SkipGolomb();		// bit_depth_chroma_minus8
+	bits.Bits(1);			// qpprime_y_zero_transform_bypass_flag
+	const bool present = bits.Bits(1);	// seq_scaling_matrix_present_flag
+	return bits.valid && present;
+}
+
+bool H264PpsHasScalingMatrix(const uint8_t* nal, size_t size) {
+	H264BitReader bits(nal, size);
+	bits.SkipGolomb();		// pic_parameter_set_id
+	bits.SkipGolomb();		// seq_parameter_set_id
+	bits.Bits(2);			// entropy_coding_mode_flag, pic order present flag
+	if (bits.UnsignedGolomb() != 0)	// slice groups: not allowed alongside scaling matrices
+		return false;
+	bits.SkipGolomb();		// num_ref_idx_l0_default_active_minus1
+	bits.SkipGolomb();		// num_ref_idx_l1_default_active_minus1
+	bits.Bits(3);			// weighted_pred_flag, weighted_bipred_idc
+	bits.SkipGolomb();		// pic_init_qp_minus26
+	bits.SkipGolomb();		// pic_init_qs_minus26
+	bits.SkipGolomb();		// chroma_qp_index_offset
+	bits.Bits(3);			// deblocking control, constrained intra, redundant pic count
+	if (!bits.valid || !bits.MoreData())
+		return false;
+	bits.Bits(1);			// transform_8x8_mode_flag
+	const bool present = bits.Bits(1);	// pic_scaling_matrix_present_flag
+	return bits.valid && present;
+}
+
+bool H264NalHasScalingMatrix(const uint8_t* nal, size_t size) {
+	if (size < 2)
+		return false;
+	const int type = nal[0] & 0x1f;
+	return (type == 7 && H264SpsHasScalingMatrix(nal, size)) ||
+	       (type == 8 && H264PpsHasScalingMatrix(nal, size));
+}
+
+} // namespace
+
+bool openshot::H264HasCustomScalingMatrix(const uint8_t* extradata, int size) {
+	if (!extradata || size < 4)
+		return false;
+	const size_t length = size;
+	if (extradata[0] == 1 && length >= 7) {
+		// avcC (MP4, MOV, MKV): counted lists of SPS, then PPS, each with a 16-bit size.
+		size_t position = 5;
+		for (int list = 0; list < 2; ++list) {
+			if (position >= length)
+				return false;
+			int count = extradata[position++] & (list == 0 ? 0x1f : 0xff);
+			while (count-- > 0) {
+				if (position + 2 > length)
+					return false;
+				const size_t nal_size = (extradata[position] << 8) | extradata[position + 1];
+				position += 2;
+				if (position + nal_size > length)
+					return false;
+				if (H264NalHasScalingMatrix(extradata + position, nal_size))
+					return true;
+				position += nal_size;
+			}
+		}
+		return false;
+	}
+	// Annex B (MPEG-TS, raw streams): parameter sets separated by 00 00 01.
+	size_t start = length;
+	for (size_t i = 0; i + 3 <= length; ++i) {
+		const bool at_start_code = extradata[i] == 0 && extradata[i + 1] == 0 && extradata[i + 2] == 1;
+		if (!at_start_code && i + 3 < length)
+			continue;
+		const size_t end = at_start_code ? i : length;
+		if (start < end && H264NalHasScalingMatrix(extradata + start, end - start))
+			return true;
+		if (at_start_code)
+			start = i + 3;
+	}
+	return false;
+}
+
+bool openshot::IntelVulkanWorkaroundsEnabled() {
+	const char* setting = std::getenv("OPENSHOT_INTEL_VULKAN_WORKAROUNDS");
+	if (setting && *setting)
+		return std::strcmp(setting, "0") != 0;
+#ifdef OPENSHOT_INTEL_VULKAN_WORKAROUNDS_DEFAULT
+	return OPENSHOT_INTEL_VULKAN_WORKAROUNDS_DEFAULT;
+#else
+	return true;
+#endif
+}
+
 void FFmpegReader::Open() {
 	// Check lifecycle state only after any in-flight Open/Close has finished.
 	const std::lock_guard<std::recursive_mutex> lock(getFrameMutex);
@@ -346,9 +498,21 @@ void FFmpegReader::Open() {
             }
 
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
+			bool intel_av1_on_cpu = false;
+#ifndef __APPLE__
+			intel_av1_on_cpu = codecId == AV_CODEC_ID_AV1 && hw_de_on &&
+				UseSoftwareForIntelAv1(ActiveGpuDevice().vendor, IntelVulkanWorkaroundsEnabled());
+			if (intel_av1_on_cpu && !intel_workaround_logged) {
+				intel_workaround_logged = true;
+				Logger::Instance()->Log(
+					"Intel Vulkan workaround: AV1 decodes on the CPU "
+					"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
+					Logger::LevelInfo);
+			}
+#endif
 			// Full FFmpeg builds prefer libdav1d for AV1, but that decoder cannot
-			// produce Vulkan frames. Keep it as the default for software retries.
-			if (codecId == AV_CODEC_ID_AV1 && hw_de_on && VulkanAv1DecodeSupported()) {
+			// produce Vulkan frames. Keep it as the default for software decoding.
+			if (codecId == AV_CODEC_ID_AV1 && hw_de_on && !intel_av1_on_cpu && VulkanAv1DecodeSupported()) {
 				const AVCodec* native_av1 = avcodec_find_decoder_by_name("av1");
 				if (native_av1)
 					pCodec = native_av1;
@@ -379,6 +543,22 @@ void FFmpegReader::Open() {
 							break;
 						}
 					}
+#ifndef __APPLE__
+					if (intel_av1_on_cpu)
+						hw_de_supported = 0;
+					if (hw_de_supported && codecId == AV_CODEC_ID_H264 &&
+						H264HasCustomScalingMatrix(pStream->codecpar->extradata, pStream->codecpar->extradata_size) &&
+						UseSoftwareForIntelH264(ActiveGpuDevice().vendor, true, IntelVulkanWorkaroundsEnabled())) {
+						hw_de_supported = 0;
+						if (!intel_workaround_logged) {
+							intel_workaround_logged = true;
+							Logger::Instance()->Log(
+								"Intel Vulkan workaround: H.264 with custom scaling matrices decodes on the CPU "
+								"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
+								Logger::LevelInfo);
+						}
+					}
+#endif
 #endif
 				}
 #endif
@@ -1717,6 +1897,14 @@ void FFmpegReader::NoteHardwareDecodeFailure(int err, const char* stage) {
 	if (!hw_de_on || !hw_de_supported || force_sw_decode) {
 		return;
 	}
+	if (IsHardwareDecodeUnavailable(err)) {
+		// This decoder will refuse every packet, so a GPU retry cannot help.
+		Logger::Instance()->Log(
+			std::string("GPU decoder cannot decode this file (") + stage + " [" + av_err2string(err) + "]); " + path,
+			Logger::LevelWarning);
+		hw_decode_failed = true;
+		return;
+	}
 	if (IsHardwareDecodeHardFailure(err)) {
 		// The decoder is broken from here on; reopen before sending it anything else.
 		Logger::Instance()->Log(
@@ -1724,6 +1912,14 @@ void FFmpegReader::NoteHardwareDecodeFailure(int err, const char* stage) {
 			Logger::LevelWarning);
 		hw_decode_failed = true;
 		hw_decode_hard_failure = true;
+		return;
+	}
+	if (hw_decode_retried && IsDecodeError(err)) {
+		// The replacement decoder failed too, whatever the error: stop using the GPU.
+		Logger::Instance()->Log(
+			std::string("GPU decode failed again after a retry during ") + stage + " [" + av_err2string(err) + "]; " + path,
+			Logger::LevelWarning);
+		hw_decode_failed = true;
 		return;
 	}
 	if (err == AVERROR_INVALIDDATA && packet_status.video_decoded == 0) {

@@ -27,6 +27,7 @@
 #include <iostream>
 #include <stdio.h>
 #include <memory>
+#include <string>
 #include <vector>
 #include "AudioLocation.h"
 #include "CacheMemory.h"
@@ -90,6 +91,45 @@ namespace openshot {
 	/// Sending it more packets after one of these is not safe.
 	inline bool IsHardwareDecodeHardFailure(int error) {
 		return error == AVERROR_EXTERNAL;
+	}
+
+	/// True when a decoder reports it has no way to decode the stream at all.
+	/// FFmpeg's hardware-only AV1 decoder returns this for every packet when
+	/// the GPU refuses to set up AV1 decoding, so no frame would ever arrive.
+	inline bool IsHardwareDecodeUnavailable(int error) {
+		return error == AVERROR(ENOSYS);
+	}
+
+	/// Whether an H.264 stream's parameter sets (avcC or Annex B extradata)
+	/// replace the flat scaling matrix with their own.
+	bool H264HasCustomScalingMatrix(const uint8_t* extradata, int size);
+
+	/// Whether to avoid Intel's Vulkan video decoder where it is known to
+	/// produce wrong pictures. OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 or 1
+	/// overrides the build default (the ENABLE_INTEL_VULKAN_WORKAROUNDS option).
+	bool IntelVulkanWorkaroundsEnabled();
+
+	/// Intel's Vulkan decoder ignores custom H.264 scaling matrices (seen on
+	/// Windows driver 32.0.101.9033), so those streams decode on the CPU there.
+	inline bool UseSoftwareForIntelH264(const std::string& gpu_vendor,
+			bool custom_scaling_matrix, bool workarounds_enabled) {
+		return workarounds_enabled && custom_scaling_matrix && gpu_vendor == "Intel";
+	}
+
+	/// Intel's Vulkan AV1 decoder has not produced a correct picture on any
+	/// GPU tried: it refuses to start (Arc, Windows driver 32.0.101.9033) or
+	/// returns green frames and then loses the device (UHD Graphics). AV1
+	/// decodes on the CPU there.
+	inline bool UseSoftwareForIntelAv1(const std::string& gpu_vendor, bool workarounds_enabled) {
+		return workarounds_enabled && gpu_vendor == "Intel";
+	}
+
+	/// True for any decoder error other than "send more input" or end of file.
+	/// A reader that already used its GPU retry treats each of these as final:
+	/// a lost device fails every later call with errors such as ENOMEM, which
+	/// are not hard failures on their own.
+	inline bool IsDecodeError(int error) {
+		return error < 0 && error != AVERROR(EAGAIN) && error != AVERROR_EOF;
 	}
 
 	/// A hard failure gets one retry on the GPU per reader, because a fresh decoder
@@ -217,6 +257,7 @@ namespace openshot {
 		bool hw_decode_failed = false;
 		bool hw_decode_hard_failure = false;	///< The pending failure came from the decoder itself (e.g. a driver error)
 		bool hw_decode_retried = false;		///< This reader already used its one GPU retry
+		bool intel_workaround_logged = false;	///< The CPU decode reason was already logged for this reader
 		int hw_decode_error_count = 0;
 		bool hw_decode_succeeded = false;
 #if USE_HW_ACCEL

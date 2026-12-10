@@ -91,7 +91,13 @@ std::shared_ptr<Frame> Stabilizer::GetFrame(std::shared_ptr<Frame> frame, int64_
                 }
                 const auto& t=transform->second;
                 const int w=surface->GetWidth(),h=surface->GetHeight();
-                const cv::Mat rotation=(cv::Mat_<double>(2,3)<<cos(t.da),-sin(t.da),t.dx*w,sin(t.da),cos(t.da),t.dy*h);
+                cv::Mat rotation(2, 3, CV_64F);
+                rotation.at<double>(0, 0) = cos(t.da);
+                rotation.at<double>(0, 1) = -sin(t.da);
+                rotation.at<double>(0, 2) = t.dx * w;
+                rotation.at<double>(1, 0) = sin(t.da);
+                rotation.at<double>(1, 1) = cos(t.da);
+                rotation.at<double>(1, 2) = t.dy * h;
                 const float scale=zoom.GetValue(frame_number);
                 const auto zoom_matrix=cv::getRotationMatrix2D(cv::Point2f(w/2,h/2),0,scale);
                 // OpenCV quantizes each axis independently before the 1/32-pixel interpolation.
