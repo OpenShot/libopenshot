@@ -543,6 +543,44 @@ TEST_CASE( "SizeOrdering_x264_CRF", "[libopenshot][ffmpegwriter][filesize]" )
 	reader.Close();
 }
 
+TEST_CASE( "SizeOrdering_x264_QP", "[libopenshot][ffmpegwriter][filesize]" )
+{
+	std::stringstream path;
+	path << TEST_MEDIA_PATH << "sintel_trailer-720p.mp4";
+	FFmpegReader reader(path.str());
+	reader.Open();
+
+	auto file_size = [](const std::string& file_path) -> std::streamoff {
+		std::ifstream in(file_path, std::ios::binary | std::ios::ate);
+		if (!in)
+			return -1;
+		return in.tellg();
+	};
+
+	auto encode = [&](const std::string& out_name, int qp) -> std::streamoff {
+		FFmpegWriter w(out_name);
+		w.SetAudioOptions(false, "", 48000, 2, LAYOUT_STEREO, 128000);
+		w.SetVideoOptions(true, "libx264", Fraction(24,1), 320, 180, Fraction(1,1), false, false, qp);
+		w.PrepareStreams();
+		w.SetOption(VIDEO_STREAM, "qp", std::to_string(qp));
+		w.Open();
+		w.WriteFrame(&reader, 1, 32);
+		w.Close();
+		const auto size = file_size(out_name);
+		REQUIRE(size > 0);
+		return size;
+	};
+
+	const auto low_size = encode("SizeOrdering_x264_QP_low.mp4", 35);
+	const auto med_size = encode("SizeOrdering_x264_QP_med.mp4", 28);
+	const auto high_size = encode("SizeOrdering_x264_QP_high.mp4", 20);
+
+	CHECK(low_size < med_size);
+	CHECK(med_size < high_size);
+
+	reader.Close();
+}
+
 TEST_CASE( "SizeOrdering_vp9_CRF", "[libopenshot][ffmpegwriter][filesize]" )
 {
 	std::stringstream path;
