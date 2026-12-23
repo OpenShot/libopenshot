@@ -732,6 +732,26 @@ TEST_CASE("VideoToolbox export shares decoder compositor and encoder surfaces", 
 }
 #endif
 
+TEST_CASE("Vulkan uploads preserve row order after releasing preview pixels", "[vulkan][hardware][upload]") {
+    if (!VulkanAvailable()) return;
+    for (const auto size : {QSize(836, 468), QSize(837, 469)}) {
+        QImage image(size, QImage::Format_RGBA8888_Premultiplied);
+        image.fill(Qt::red);
+        image.setPixelColor(0, 0, Qt::green);
+        image.setPixelColor(size.width() - 1, size.height() - 1, Qt::cyan);
+        image.setPixelColor(11, 23, QColor(0, 0, 255, 128));
+        const auto surface = openshot::UploadVulkanImage(image);
+        image = QImage();
+        openshot::ReleaseVulkanUploads();
+        const auto pixels = surface->Materialize();
+        REQUIRE(pixels.size() == size);
+        CHECK(pixels.pixelColor(0, 0) == QColor(Qt::green));
+        CHECK(pixels.pixelColor(size.width() - 1, size.height() - 1) == QColor(Qt::cyan));
+        CHECK(pixels.pixelColor(11, 23) == QColor(0, 0, 255, 128));
+        CHECK(pixels.pixelColor(11, size.height() - 24) == QColor(Qt::red));
+    }
+}
+
 TEST_CASE("CPU image uploads cache pixels and preserve alpha ownership", "[vulkan][hardware][upload]") {
     if (!VulkanAvailable()) return;
     openshot::ReleaseVulkanUploads();
