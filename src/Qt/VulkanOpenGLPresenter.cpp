@@ -47,6 +47,14 @@ extern "C" {
 
 namespace openshot {
 namespace {
+// Keep Qt's formatting for events, sizes and contexts without writing to stderr.
+template<typename... Args>
+void logPresentation(const Args&... fields) {
+    QString message;
+    (QDebug(&message) << ... << fields);
+    Logger::Instance()->Log(message.toStdString(), Logger::LevelInfo);
+}
+
 void discardGlErrors(QOpenGLFunctions* gl) {
     // Some lost contexts keep reporting an error; never spin forever draining
     // their flags. A healthy GL context has only a small finite set of errors.
@@ -269,8 +277,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
                 preview->makeCurrent();
                 if (QOpenGLContext::currentContext() != target.context) return;
                 if (GpuDebug())
-                    qWarning() << "GPU presentation framebuffer resize:" << preview->size()
-                               << "context=" << target.context.data() << "pending=" << target.pending;
+                    logPresentation("GPU presentation framebuffer resize:", preview->size(),
+                                    "context=", target.context.data(), "pending=", target.pending);
                 target.context->functions()->glFinish();
                 try { waitPending(); }
                 catch (const std::exception& error) {
@@ -284,13 +292,13 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         if (watched == widget && (type == QEvent::WindowActivate || type == QEvent::WindowDeactivate ||
                                   type == QEvent::Show || type == QEvent::Hide || type == QEvent::ParentChange)) {
             auto* preview = qobject_cast<QOpenGLWidget*>(widget.data());
-            qWarning() << "GPU presentation widget event:" << type
-                       << "frame generation=" << frame_generation << "target=" << target_generation
-                       << "context=" << (preview ? preview->context() : nullptr)
-                       << "current=" << QOpenGLContext::currentContext()
-                       << "visible=" << (widget && widget->isVisible())
-                       << "pending=" << target.pending << "copy pending=" << target.copy_pending
-                       << "thread=" << QThread::currentThreadId();
+            logPresentation("GPU presentation widget event:", type,
+                            "frame generation=", frame_generation, "target=", target_generation,
+                            "context=", (preview ? preview->context() : nullptr),
+                            "current=", QOpenGLContext::currentContext(),
+                            "visible=", (widget && widget->isVisible()),
+                            "pending=", target.pending, "copy pending=", target.copy_pending,
+                            "thread=", QThread::currentThreadId());
         }
         return QObject::eventFilter(watched, event);
     }
@@ -311,11 +319,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         fallback_delivered = false;
         const bool gpu = frame && bool(frame->GetDeferredImage());
         if (GpuDebug() && (gpu != previous_frame_gpu || frame_generation <= 10 || frame_generation % 60 == 0))
-            qWarning() << "GPU presentation frame:" << (frame ? frame->number : 0)
-                       << "generation=" << frame_generation << "GPU=" << gpu
-                       << "target=" << target_generation << "thread=" << QThread::currentThreadId()
-                       << "visible=" << (widget && widget->isVisible())
-                       << "active=" << (widget && widget->window()->isActiveWindow());
+            logPresentation("GPU presentation frame:", (frame ? frame->number : 0),
+                            "generation=", frame_generation, "GPU=", gpu,
+                            "target=", target_generation, "thread=", QThread::currentThreadId(),
+                            "visible=", (widget && widget->isVisible()),
+                            "active=", (widget && widget->window()->isActiveWindow()));
         previous_frame_gpu = gpu;
         if (frame && !gpu) {
             last_failure = "Frame is CPU-backed (decode, rendering, or an effect required CPU pixels)";
@@ -386,11 +394,11 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         context_cleanup = {};
         auto* context = QOpenGLContext::currentContext();
         if (GpuDebug() && target.device)
-            qWarning() << "GPU presentation retiring target:" << target_generation << reason
-                       << "frame generation=" << frame_generation << "size=" << target.width << target.height
-                       << "context=" << target.context.data() << "current=" << context
-                       << "pending=" << target.pending << "copy pending=" << target.copy_pending
-                       << "thread=" << QThread::currentThreadId();
+            logPresentation("GPU presentation retiring target:", target_generation, reason,
+                            "frame generation=", frame_generation, "size=", target.width, target.height,
+                            "context=", target.context.data(), "current=", context,
+                            "pending=", target.pending, "copy pending=", target.copy_pending,
+                            "thread=", QThread::currentThreadId());
         if (target.context && context == target.context) {
             // A Vulkan fence covers the buffer handoff, but not all GL/Qt work
             // using the imported objects. Finish that work before freeing the
@@ -705,7 +713,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         auto stage = [&](const char* name) {
             if (!trace) return;
             auto now = std::chrono::steady_clock::now();
-            qWarning() << "GPU presentation" << name << std::chrono::duration<double, std::milli>(now-lastStage).count();
+            logPresentation("GPU presentation", name, std::chrono::duration<double, std::milli>(now-lastStage).count());
             lastStage = now;
         };
         auto context = QOpenGLContext::currentContext();
@@ -964,9 +972,9 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
                 gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
                 gl->glGetIntegerv(GL_CURRENT_PROGRAM, &activeProgram);
                 gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
-                qWarning() << "GPU presentation draw state: error=" << error
-                           << "framebuffer=" << framebuffer << "program=" << activeProgram
-                           << "texture=" << boundTexture;
+                logPresentation("GPU presentation draw state: error=", error,
+                                "framebuffer=", framebuffer, "program=", activeProgram,
+                                "texture=", boundTexture);
                 // Log where the frame lands whenever that changes.
                 const qreal ratio = widget ? widget->devicePixelRatioF() : 0.0;
                 const std::string geometry = "draw " + std::to_string(x) + "," + std::to_string(y) + " " +
@@ -1046,7 +1054,7 @@ bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
         }
     } catch (const std::exception& error) {
         impl->last_failure = error.what();
-        qWarning() << "Vulkan presentation fallback:" << error.what();
+        Logger::Instance()->Log(std::string("Vulkan presentation fallback: ") + error.what(), Logger::LevelWarning);
         if (!VulkanDeviceLost()) {
             // Usually low GPU memory: free cached GPU images, then retry later
             // instead of failing again on every frame.
