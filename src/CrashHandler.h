@@ -19,7 +19,7 @@
 #ifdef __MINGW32__
 	#include <winsock2.h>
 	#include <windows.h>
-	#include <DbgHelp.h>
+	#include <dbghelp.h>
 #else
 	#include <execinfo.h>
 #endif
@@ -29,34 +29,21 @@
 
 namespace openshot {
 
-	/**
-	 * @brief This class is designed to catch exceptions thrown by libc (SIGABRT, SIGSEGV, SIGILL, SIGFPE)
-	 *
-	 * This class is a singleton which only needs to be instantiated 1 time, and it will register as a signal
-	 * handler with libc, and log errors using the Logger class.
-	 */
+	/// Reserve the editor's dedicated crash log before Python installs faulthandler.
+	bool InstallCrashHandler(const std::string& path);
+
+	/// Standalone timelines install native handlers on first use. Editor startup
+	/// installs them earlier so Python can chain to them on fatal signals.
 	class CrashHandler {
 	private:
-		/// Default constructor
-		CrashHandler(){return;}; 						 // Don't allow user to create an instance of this singleton
-
-		/// Default copy method
-		//CrashHandler(CrashHandler const&){};             // Don't allow the user to copy this instance
-		CrashHandler(CrashHandler const&) = delete;             // Don't allow the user to copy this instance
-
-		/// Default assignment operator
-		CrashHandler & operator=(CrashHandler const&) = delete;  // Don't allow the user to assign this instance
-
-		/// Private variable to keep track of singleton instance
-		static CrashHandler *m_pInstance;
+		CrashHandler();
+		CrashHandler(CrashHandler const&) = delete;
+		CrashHandler & operator=(CrashHandler const&) = delete;
 
 	public:
-		/// Create or get an instance of this crash handler singleton (invoke the class with this method). This also
-		/// registers the instance as a signal handler for libc
 		static CrashHandler *Instance();
 
 #ifdef __MINGW32__
-		// TODO: Windows exception handling methods
 		static void abortHandler(int signum);
 #else
 		/// Method which handles crashes and logs error
