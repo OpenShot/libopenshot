@@ -6,6 +6,8 @@
 #include "CrashHandler.h"
 #include <cerrno>
 #include <csignal>
+#include <fstream>
+#include <iterator>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -31,36 +33,80 @@ TEST_CASE("Crash handler preserves ignored SIGPIPE", "[crash-handler]") {
     CHECK(error == EPIPE);
 }
 
-TEST_CASE("Editor fault output survives a closed rotating logger", "[crash-handler]") {
-    // Exercise the terminal callback in a child, without generating a real fault.
+TEST_CASE("Editor crash handlers preserve fault details after the logger closes", "[crash-handler]") {
     char path[] = "/tmp/openshot-native-fault-XXXXXX";
     const int fd = mkstemp(path);
     REQUIRE(fd >= 0);
-    const pid_t pid = fork();
-    REQUIRE(pid >= 0);
-    if (pid == 0) {
-        if (!openshot::InstallCrashHandler(path)) _exit(90);
-        openshot::Logger::Instance()->Close();
-        struct sigaction action{};
-        if (sigaction(SIGSEGV, nullptr, &action) != 0 ||
-            !(action.sa_flags & SA_SIGINFO) ||
-            action.sa_sigaction != openshot::CrashHandler::abortHandler) _exit(91);
-        action.sa_sigaction(SIGSEGV, nullptr, nullptr);
-        _exit(92);
-    }
-    int status = 0;
-    const pid_t waited = waitpid(pid, &status, 0);
-    char log[4096] = {};
-    const auto length = read(fd, log, sizeof(log) - 1);
+    const char stale[] = "Previous crash";
+    const auto written = write(fd, stale, sizeof(stale));
     close(fd);
+    REQUIRE(written == sizeof(stale));
+
+    struct sigaction pipe_before{}, pipe_after{};
+    REQUIRE(sigaction(SIGPIPE, nullptr, &pipe_before) == 0);
+    // A failed open must allow a later retry with a writable file.
+    CHECK_FALSE(openshot::InstallCrashHandler(std::string(path) + "/missing"));
+    const bool installed = openshot::InstallCrashHandler(path);
+    std::ifstream log(path);
     unlink(path);
-    REQUIRE(waited == pid);
-    REQUIRE(WIFEXITED(status));
-    REQUIRE(WEXITSTATUS(status) == SIGSEGV);
-    REQUIRE(length > 0);
-    const std::string text(log);
-    CHECK(text.find("Signal=" + std::to_string(SIGSEGV)) == 0);
-    CHECK(text.find("FaultAddress=") == std::string::npos);
-    CHECK(text.find("0x") != std::string::npos);
+    REQUIRE(installed);
+    REQUIRE(log.good());
+    CHECK(log.peek() == std::ifstream::traits_type::eof());
+    log.clear();
+    REQUIRE(sigaction(SIGPIPE, nullptr, &pipe_after) == 0);
+    CHECK(pipe_after.sa_handler == pipe_before.sa_handler);
+
+    for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE}) {
+        struct sigaction action{};
+        REQUIRE(sigaction(sig, nullptr, &action) == 0);
+        CHECK((action.sa_flags & SA_SIGINFO) != 0);
+        CHECK((action.sa_flags & SA_ONSTACK) != 0);
+        CHECK(action.sa_sigaction == openshot::CrashHandler::abortHandler);
+    }
+
+    // A later timeline must leave Python's replacement handler in place.
+    struct sigaction replacement{}, original{}, current{};
+    replacement.sa_handler = SIG_IGN;
+    sigemptyset(&replacement.sa_mask);
+    REQUIRE(sigaction(SIGABRT, &replacement, &original) == 0);
+    openshot::CrashHandler::Instance();
+    CHECK(openshot::InstallCrashHandler(path));
+    CHECK(sigaction(SIGABRT, nullptr, &current) == 0);
+    CHECK(sigaction(SIGABRT, &original, nullptr) == 0);
+    CHECK(current.sa_handler == SIG_IGN);
+
+    // Only the terminal callback needs a child process. No real signal is raised.
+    openshot::Logger::Instance()->Close();
+    std::streamoff offset = 0;
+    for (int sig : {SIGSEGV, SIGBUS, SIGABRT}) {
+        CAPTURE(sig);
+        siginfo_t info{};
+        info.si_code = sig == SIGSEGV ? 0 : 1;
+        info.si_addr = reinterpret_cast<void*>(12345);
+        const pid_t pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            openshot::CrashHandler::abortHandler(sig, &info, nullptr);
+            _exit(92);
+        }
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        REQUIRE(WIFEXITED(status));
+        REQUIRE(WEXITSTATUS(status) == sig);
+        log.seekg(offset);
+        const std::string text(std::istreambuf_iterator<char>(log), {});
+        REQUIRE_FALSE(text.empty());
+        offset += text.size();
+        CHECK(text.find("Signal=" + std::to_string(sig) + "\n") == 0);
+#ifdef __linux__
+        CHECK(text.find("Thread=" + std::to_string(pid) + "\n") != std::string::npos);
+#endif
+        // Only hardware faults carry a meaningful address, never re-raised signals.
+        if (sig == SIGBUS)
+            CHECK(text.find("FaultAddress=12345\n") != std::string::npos);
+        else
+            CHECK(text.find("FaultAddress=") == std::string::npos);
+        CHECK(text.find("0x") != std::string::npos);
+    }
 }
 #endif

@@ -12,6 +12,7 @@
 
 #include "CrashHandler.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <iomanip>
@@ -80,10 +81,12 @@ bool openshot::InstallCrashHandler(const std::string& path)
 }
 
 #ifdef __MINGW32__
-static void writeFault(const char* text)
+template<size_t N>
+static void writeFault(const char (&text)[N])
 {
     DWORD written;
-    WriteFile(faultFile, text, static_cast<DWORD>(strlen(text)), &written, nullptr);
+    const auto end = std::find(text, text + N, '\0');
+    WriteFile(faultFile, text, static_cast<DWORD>(end - text), &written, nullptr);
 }
 
 // Module-relative PCs remain useful with stripped builds and ASLR. Write the
@@ -154,14 +157,15 @@ static void walkFault(CONTEXT context)
 }
 #else
 // No formatting streams, heap-owned strings, or Logger locks in the handler.
-static void writeNumber(const char* key, unsigned long value)
+template<size_t N>
+static void writeNumber(const char (&key)[N], unsigned long value)
 {
     char digits[32];
     char* end = digits + sizeof(digits);
     char* p = end;
     *--p = '\n';
     do { *--p = '0' + value % 10; } while ((value /= 10) != 0);
-    if (write(faultFile, key, strlen(key)) < 0) return;
+    if (write(faultFile, key, N - 1) < 0) return;
     const auto written = write(faultFile, p, end - p);
     (void)written;
 }
