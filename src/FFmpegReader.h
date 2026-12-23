@@ -109,6 +109,12 @@ namespace openshot {
 	/// overrides the build default (the ENABLE_INTEL_VULKAN_WORKAROUNDS option).
 	bool IntelVulkanWorkaroundsEnabled();
 
+	/// On Linux with libavcodec 60 the second H.264 packet can fault inside
+	/// Vulkan decode on NVIDIA before avcodec_send_packet returns (#6299).
+	inline bool UseSoftwareForNvidiaH264(const std::string& vendor, unsigned codec_major) {
+		return codec_major == 60 && vendor == "NVIDIA";
+	}
+
 	/// Intel's Vulkan decoder ignores custom H.264 scaling matrices (seen on
 	/// Windows driver 32.0.101.9033), so those streams decode on the CPU there.
 	inline bool UseSoftwareForIntelH264(const std::string& gpu_vendor,
@@ -252,7 +258,7 @@ namespace openshot {
 		bool hw_decode_failed = false;
 		bool hw_decode_hard_failure = false;	///< The pending failure came from the decoder itself (e.g. a driver error)
 		bool hw_decode_retried = false;		///< This reader already used its one GPU retry
-		bool intel_workaround_logged = false;	///< The CPU decode reason was already logged for this reader
+		bool decode_workaround_logged = false;	///< The CPU decode reason was already logged for this reader
 		int hw_decode_error_count = 0;
 		bool hw_decode_succeeded = false;
 #if USE_HW_ACCEL

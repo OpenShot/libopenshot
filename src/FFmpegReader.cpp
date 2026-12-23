@@ -491,8 +491,8 @@ void FFmpegReader::Open() {
 #ifndef __APPLE__
 			intel_av1_on_cpu = codecId == AV_CODEC_ID_AV1 && hw_de_on &&
 				UseSoftwareForIntelAv1(ActiveGpuDevice().vendor, IntelVulkanWorkaroundsEnabled());
-			if (intel_av1_on_cpu && !intel_workaround_logged) {
-				intel_workaround_logged = true;
+			if (intel_av1_on_cpu && !decode_workaround_logged) {
+				decode_workaround_logged = true;
 				Logger::Instance()->Log(
 					"Intel Vulkan workaround: AV1 decodes on the CPU "
 					"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
@@ -535,12 +535,24 @@ void FFmpegReader::Open() {
 #ifndef __APPLE__
 					if (intel_av1_on_cpu)
 						hw_de_supported = 0;
+#ifdef __linux__
+					if (hw_de_supported && codecId == AV_CODEC_ID_H264 &&
+							UseSoftwareForNvidiaH264(ActiveGpuDevice().vendor, avcodec_version() >> 16)) {
+						hw_de_supported = 0;
+						if (!decode_workaround_logged) {
+							decode_workaround_logged = true;
+							Logger::Instance()->Log(
+								"NVIDIA Vulkan workaround: decoding H.264 on CPU with Linux libavcodec 60 "
+								"to avoid a native crash (#6299)", Logger::LevelInfo);
+						}
+					}
+#endif
 					if (hw_de_supported && codecId == AV_CODEC_ID_H264 &&
 						H264HasCustomScalingMatrix(pStream->codecpar->extradata, pStream->codecpar->extradata_size) &&
 						UseSoftwareForIntelH264(ActiveGpuDevice().vendor, true, IntelVulkanWorkaroundsEnabled())) {
 						hw_de_supported = 0;
-						if (!intel_workaround_logged) {
-							intel_workaround_logged = true;
+						if (!decode_workaround_logged) {
+							decode_workaround_logged = true;
 							Logger::Instance()->Log(
 								"Intel Vulkan workaround: H.264 with custom scaling matrices decodes on the CPU "
 								"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
