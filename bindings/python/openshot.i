@@ -122,6 +122,7 @@ class QWidget;
 #include "Timeline.h"
 #include "Qt/VideoCacheThread.h"
 #include "Logger.h"
+#include "CrashHandler.h"
 #include <QtWidgets/QWidget>
 
 static void *openshot_swig_pylong_as_ptr(PyObject *obj) {
@@ -540,6 +541,7 @@ namespace openshot { void ReleaseVulkanMemory(); uint64_t VulkanFrameReadbackCou
 %include "Qt/VideoCacheThread.h"
 %include "Timeline.h"
 %include "Logger.h"
+namespace openshot { bool InstallCrashHandler(const std::string& path); }
 
 #ifdef USE_OPENCV
     %include "ClipProcessingJobs.h"
