@@ -4,6 +4,7 @@
 #include "openshot_catch.h"
 #include "FFmpegReader.h"
 #include "GpuDevices.h"
+#include "VulkanMemory.h"
 #include "VulkanFrameImage.h"
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -41,4 +42,40 @@ TEST_CASE("A lost GPU device moves open readers and new work to the CPU", "[vulk
     CHECK(frame->GetImage()->width() == 1280);
     if (!gpu_decoded) WARN("GPU decode was not active before the loss on this system");
     reader.Close();
+}
+
+TEST_CASE("A confirmed full Vulkan heap backs off temporarily", "[vulkan][memory]") {
+    using namespace openshot::vulkan_memory;
+    CHECK_FALSE(Exhausted(0, 0));
+    CHECK_FALSE(Exhausted(1092, 1093));
+    CHECK(Exhausted(1093, 1093));
+    CHECK(Exhausted(1094, 1093));
+    Backoff pressure;
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    CHECK_FALSE(pressure.Active(start));
+    CHECK(pressure.Start(start));
+    CHECK(pressure.Active(start + seconds(4)));
+    CHECK_FALSE(pressure.Start(start + seconds(4)));
+    CHECK(pressure.Active(start + seconds(5)));
+    CHECK_FALSE(pressure.Active(start + seconds(9)));
+}
+
+TEST_CASE("Readback retries only recoverable allocation failures once", "[vulkan][memory]") {
+    using openshot::vulkan_memory::Readback;
+    int calls = 0, releases = 0;
+    auto cleanup = [&] { ++releases; return true; };
+    CHECK(Readback([&] { return ++calls == 1 ? AVERROR(ENOMEM) : 0; }, cleanup) == 0);
+    CHECK(calls == 2);
+    CHECK(releases == 1);
+    calls = 0;
+    CHECK(Readback([&] { ++calls; return AVERROR(ENOMEM); }, cleanup) == AVERROR(ENOMEM));
+    CHECK(calls == 2);
+    CHECK(releases == 2);
+    calls = 0;
+    CHECK(Readback([&] { ++calls; return AVERROR_EXTERNAL; }, cleanup) == AVERROR_EXTERNAL);
+    CHECK(calls == 1);
+    CHECK(releases == 2);
+    CHECK(Readback([&] { ++calls; return AVERROR(ENOMEM); }, [] { return false; }) == AVERROR(ENOMEM));
+    CHECK(calls == 2);
 }

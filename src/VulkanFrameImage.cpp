@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "GpuMetrics.h"
 #include "VulkanFrameImage.h"
+#include "VulkanMemory.h"
 #include "GpuDevices.h"
 #include "Logger.h"
 #include "GpuDebug.h"
@@ -83,9 +84,20 @@ void RecordVulkanUploadFailure() {
     upload_failures.fetch_add(1, std::memory_order_relaxed);
     gpu_metrics::Record(gpu_metrics::UploadFailure);
 }
+namespace vulkan_memory {
+static Backoff backoff;
+void ReportExhaustion() {
+    if (backoff.Start())
+        Logger::Instance()->Log("Vulkan memory budget exhausted. Pausing GPU processing for five seconds",
+                                Logger::LevelWarning);
+}
+bool UnderPressure() { return backoff.Active(); }
+}
+
 bool VulkanRenderingEnabled() {
     const char* backend = std::getenv("OPENSHOT_RENDER_BACKEND");
-    return !(backend && std::strcmp(backend, "cpu") == 0) && !VulkanDeviceLost() && LoadVulkan();
+    return !(backend && std::strcmp(backend, "cpu") == 0) && !VulkanDeviceLost() &&
+           !vulkan_memory::UnderPressure() && LoadVulkan();
 }
 struct VulkanFrameImage::Impl {
     OwnedFrame frame;
@@ -141,7 +153,17 @@ QImage VulkanFrameImage::Materialize() const {
     else
 #endif
     {
-        const int result = av_hwframe_transfer_data(cpu.get(), impl->frame.get(), 0);
+        const int result = vulkan_memory::Readback([&] {
+            return av_hwframe_transfer_data(cpu.get(), impl->frame.get(), 0);
+        }, [&] {
+            if (VulkanDeviceLost()) return false;
+            Logger::Instance()->Log("Vulkan readback ran out of memory. Releasing cached surfaces and retrying once",
+                                    Logger::LevelWarning);
+            cpu = AllocateFrame();
+            ReleaseVulkanUploads();
+            vulkan_memory::DropOutputPools();
+            return !VulkanDeviceLost();
+        });
         if (result < 0) LogReadbackFailure(impl->frame.get(), result);
         Check(result, "Read back Vulkan frame");
     }

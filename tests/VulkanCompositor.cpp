@@ -7,6 +7,7 @@
 #define CATCH_CONFIG_EXTERNAL_INTERFACES
 #include "openshot_catch.h"
 #include "VulkanCompositor.h"
+#include "VulkanMemory.h"
 #include "VulkanQueue.h"
 #include "VulkanFrameImage.h"
 #include "VulkanEncodeConverter.h"
@@ -135,6 +136,16 @@ void EnsureVulkanTestApplication() {
     if(!QGuiApplication::instance()) VulkanTestApplication()=std::make_unique<QGuiApplication>(argc,argv);
 }
 }
+TEST_CASE("Dropping Vulkan pools preserves outstanding pixels", "[vulkan][memory]") {
+    if (!VulkanAvailable()) return;
+    const auto frame = openshot::SolidVulkanImage(128, 64, Qt::red);
+    openshot::vulkan_memory::DropOutputPools();
+    openshot::ReleaseVulkanUploads();
+    const auto next = openshot::SolidVulkanImage(128, 64, Qt::blue);
+    CHECK(frame->Materialize().pixelColor(42, 21) == QColor(Qt::red));
+    CHECK(next->Materialize().pixelColor(42, 21) == QColor(Qt::blue));
+}
+
 TEST_CASE("Vulkan GPU listing reports the card OpenShot renders with", "[vulkan][hardware]") {
     if(!VulkanAvailable()) return;
     const auto active=openshot::ActiveGpuDevice();

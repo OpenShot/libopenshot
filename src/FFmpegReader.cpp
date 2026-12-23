@@ -40,6 +40,7 @@ extern "C" {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
+#include "VulkanMemory.h"
 #ifndef __APPLE__
 #include "VulkanDecodeTrace.h"
 #endif
@@ -1578,8 +1579,10 @@ std::shared_ptr<Frame> FFmpegReader::GetFrame(int64_t requested_frame) {
 #endif
 
 #if USE_HW_ACCEL && defined(OPENSHOT_ENABLE_GPU_FRAME)
-		// A lost GPU device cannot decode; reopen this reader on the CPU.
-		if (hw_de_on && !force_sw_decode && VulkanDeviceLost()) {
+		// Drain active decoders too. Otherwise they keep allocating surfaces
+		// even after the compositor has moved new work to the CPU.
+		if (hw_de_on && !force_sw_decode && (VulkanDeviceLost() ||
+				(hw_de_supported && vulkan_memory::UnderPressure()))) {
 			hw_decode_failed = true;
 			ReopenWithoutHardwareDecode(requested_frame);
 		}
@@ -2230,12 +2233,12 @@ bool FFmpegReader::ReopenWithoutHardwareDecode(int64_t requested_frame) {
 		"video_packets_decoded", packet_status.video_decoded,
 		"hw_decode_error_count", hw_decode_error_count);
 
-	bool device_lost = false;
+	bool gpu_unavailable = false;
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
-	device_lost = VulkanDeviceLost();
+	gpu_unavailable = VulkanDeviceLost() || vulkan_memory::UnderPressure();
 #endif
 	const bool retry_hardware = ChooseHardwareDecodeRecovery(
-		hw_decode_hard_failure, hw_decode_retried, device_lost) == HardwareDecodeRecovery::RetryHardware;
+		hw_decode_hard_failure, hw_decode_retried, gpu_unavailable) == HardwareDecodeRecovery::RetryHardware;
 	if (retry_hardware)
 		hw_decode_retried = true;
 	else
