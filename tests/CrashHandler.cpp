@@ -1,8 +1,8 @@
 // Copyright (c) 2026 OpenShot Studios, LLC
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "openshot_catch.h"
-
+// Load Windows COM declarations before Catch brings its IStream into scope.
 #include "CrashHandler.h"
+#include "openshot_catch.h"
 #include <fstream>
 #include <iterator>
 
