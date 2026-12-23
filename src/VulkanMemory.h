@@ -11,8 +11,10 @@ extern "C" {
 namespace openshot {
 namespace vulkan_memory {
 // A zero budget is unavailable, not evidence of exhaustion.
-inline bool Exhausted(uint64_t usage, uint64_t budget) {
-    return budget && usage >= budget;
+// Driver counters are in bytes, while reports round to whole MiB. A
+// failed image can exceed the remaining headroom before usage hits 100%.
+inline bool Exhausted(uint64_t usage, uint64_t budget, uint64_t required) {
+    return budget && (usage >= budget || budget - usage < required);
 }
 
 // Allow outstanding GPU frames to drain before new work starts allocating

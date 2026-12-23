@@ -46,10 +46,14 @@ TEST_CASE("A lost GPU device moves open readers and new work to the CPU", "[vulk
 
 TEST_CASE("A confirmed full Vulkan heap backs off temporarily", "[vulkan][memory]") {
     using namespace openshot::vulkan_memory;
-    CHECK_FALSE(Exhausted(0, 0));
-    CHECK_FALSE(Exhausted(1092, 1093));
-    CHECK(Exhausted(1093, 1093));
-    CHECK(Exhausted(1094, 1093));
+    CHECK_FALSE(Exhausted(0, 0, 1));
+    CHECK_FALSE(Exhausted(1092, 1093, 1));
+    CHECK(Exhausted(1093, 1093, 1));
+    CHECK(Exhausted(1094, 1093, 1));
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr uint64_t rgba = 1920 * 1080 * 4;
+    CHECK(Exhausted(1093 * mib - 512, 1093 * mib, rgba));
+    CHECK_FALSE(Exhausted(1093 * mib - rgba, 1093 * mib, rgba));
     Backoff pressure;
     using namespace std::chrono;
     const auto start = steady_clock::now();

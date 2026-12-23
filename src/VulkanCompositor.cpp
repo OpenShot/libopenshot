@@ -56,7 +56,7 @@ using FramePtr=std::unique_ptr<AVFrame,FrameDelete>;
 // Only queried on an allocation failure. Distinguish memory pressure from an
 // unsupported/failed allocation without assuming FFmpeg's ENOMEM means full VRAM.
 #ifndef __APPLE__
-bool AppendMemoryBudget(std::ostream& detail,VkPhysicalDevice device) {
+bool AppendMemoryBudget(std::ostream& detail,VkPhysicalDevice device,uint64_t required) {
     uint32_t count=0;
     if(vkEnumerateDeviceExtensionProperties(device,nullptr,&count,nullptr)!=VK_SUCCESS) return false;
     std::vector<VkExtensionProperties> extensions(count);
@@ -72,7 +72,7 @@ bool AppendMemoryBudget(std::ostream& detail,VkPhysicalDevice device) {
     bool exhausted=false;
     for(uint32_t i=0;i<memory.memoryProperties.memoryHeapCount;++i){
         if(!(memory.memoryProperties.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-        exhausted |= vulkan_memory::Exhausted(budget.heapUsage[i],budget.heapBudget[i]);
+        exhausted |= vulkan_memory::Exhausted(budget.heapUsage[i],budget.heapBudget[i],required);
         detail << ", heap" << i << "_usage=" << budget.heapUsage[i]/mib
                << "MiB, heap" << i << "_budget=" << budget.heapBudget[i]/mib << "MiB";
     }
@@ -450,7 +450,10 @@ public:
                        << ", usage=0x" << std::hex << vc->usage
                        << ", image_flags=0x" << vc->img_flags << std::dec
                        << ", tiling=" << vc->tiling;
-                if(AppendMemoryBudget(detail,vkcontext->phys_dev)){
+                // Lower bound only. Tiling, padding and metadata may cost more.
+                const uint64_t pixels=uint64_t(width)*height;
+                const uint64_t required=encode_nv12 ? pixels+pixels/2 : pixels*4;
+                if(AppendMemoryBudget(detail,vkcontext->phys_dev,required)){
                     vulkan_memory::ReportExhaustion();
                     // Keep live frames and the current submission intact. Only
                     // drop pool ownership, never reset the running pipeline.
