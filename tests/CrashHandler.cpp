@@ -2,12 +2,46 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "openshot_catch.h"
 
-#ifndef _WIN32
 #include "CrashHandler.h"
-#include <cerrno>
-#include <csignal>
 #include <fstream>
 #include <iterator>
+
+#ifdef _WIN32
+TEST_CASE("Windows crash filter records the fault and native stack", "[crash-handler]") {
+    // The fault handle stays open for this test process's lifetime.
+    const char* path = "openshot-CrashHandler-test.log";
+    // Isolate the filter from Catch's own exception handling, then restore it
+    // before calling the installed filter directly. No OS exception is raised.
+    const auto previous = SetUnhandledExceptionFilter(nullptr);
+    const bool installed = openshot::InstallCrashHandler(path);
+    const auto filter = SetUnhandledExceptionFilter(previous);
+    REQUIRE(installed);
+    REQUIRE(filter != nullptr);
+
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    EXCEPTION_RECORD record{};
+    record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    record.NumberParameters = 2;
+    record.ExceptionInformation[0] = 1;  // Write
+    record.ExceptionInformation[1] = 12345;
+    EXCEPTION_POINTERS fault{&record, &context};
+    openshot::Logger::Instance()->Close();
+    CHECK(filter(&fault) == EXCEPTION_CONTINUE_SEARCH);
+
+    std::ifstream log(path);
+    REQUIRE(log.good());
+    const std::string text(std::istreambuf_iterator<char>(log), {});
+    CHECK(text.find("Exception=0xc0000005\n") == 0);
+    CHECK(text.find("Thread=" + std::to_string(GetCurrentThreadId()) + "\n") != std::string::npos);
+    CHECK(text.find("Access=1\nFaultAddress=") != std::string::npos);
+    const auto first = text.find("openshot-CrashHandler-test.exe+0x");
+    REQUIRE(first != std::string::npos);
+    CHECK(text.find("+0x", text.find('\n', first)) != std::string::npos);
+}
+#else
+#include <cerrno>
+#include <csignal>
 #include <unistd.h>
 #include <sys/wait.h>
 

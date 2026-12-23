@@ -52,6 +52,7 @@ set(OPENSHOT_TESTS
   Color
   ColorManagement
   Coordinate
+  CrashHandler
   DummyReader
   FFmpegCapabilities
   FFmpegReader
@@ -111,12 +112,6 @@ if(ENABLE_GPU_FRAME)
   if(NOT APPLE)
     list(APPEND OPENSHOT_TESTS VulkanDecodeTrace)
   endif()
-endif()
-
-# The SIGPIPE crash-handler test is POSIX-only. Do not create an empty
-# Catch2 executable on Windows, where discovery registers a NOT_BUILT test.
-if(NOT WIN32)
-  list(APPEND OPENSHOT_TESTS CrashHandler)
 endif()
 
 # ImageMagick related test files
