@@ -106,21 +106,40 @@ static void writePC(DWORD64 pc)
     writeFault(line);
 }
 
-static void walkFault(CONTEXT context)
+// Both crash reporting paths must start StackWalk64 with the target CPU's registers.
+static DWORD initializeStackFrame(STACKFRAME64& frame, const CONTEXT& context)
 {
-    STACKFRAME64 frame{};
-#ifdef _WIN64
-    const DWORD machine = IMAGE_FILE_MACHINE_AMD64;
+    frame.AddrPC.Mode = frame.AddrStack.Mode = frame.AddrFrame.Mode = AddrModeFlat;
+#if defined(_M_ARM64) || defined(__aarch64__)
+    frame.AddrPC.Offset = context.Pc;
+    frame.AddrStack.Offset = context.Sp;
+    frame.AddrFrame.Offset = context.Fp;
+    return IMAGE_FILE_MACHINE_ARM64;
+#elif defined(_M_X64) || defined(__x86_64__)
     frame.AddrPC.Offset = context.Rip;
     frame.AddrStack.Offset = context.Rsp;
     frame.AddrFrame.Offset = context.Rsp;
-#else
-    const DWORD machine = IMAGE_FILE_MACHINE_I386;
+    return IMAGE_FILE_MACHINE_AMD64;
+#elif defined(_M_IX86) || defined(__i386__)
     frame.AddrPC.Offset = context.Eip;
     frame.AddrStack.Offset = context.Esp;
     frame.AddrFrame.Offset = context.Ebp;
+    return IMAGE_FILE_MACHINE_I386;
+#elif defined(_M_IA64)
+    frame.AddrPC.Offset = context.StIIP;
+    frame.AddrStack.Offset = frame.AddrFrame.Offset = context.IntSp;
+    frame.AddrBStore.Offset = context.RsBSP;
+    frame.AddrBStore.Mode = AddrModeFlat;
+    return IMAGE_FILE_MACHINE_IA64;
+#else
+#error Unsupported Windows stack walking architecture
 #endif
-    frame.AddrPC.Mode = frame.AddrStack.Mode = frame.AddrFrame.Mode = AddrModeFlat;
+}
+
+static void walkFault(CONTEXT context)
+{
+    STACKFRAME64 frame{};
+    const DWORD machine = initializeStackFrame(frame, context);
     writePC(frame.AddrPC.Offset);
     HANDLE process = GetCurrentProcess();
     if (!SymInitialize(process, nullptr, TRUE)) return;
@@ -304,37 +323,8 @@ void CrashHandler::printStackTrace(FILE *out, unsigned int max_frames)
 
 	SymInitialize(process, NULL, TRUE);
 
-	DWORD image;
-	STACKFRAME64 stackframe;
-	ZeroMemory(&stackframe, sizeof(STACKFRAME64));
-
-#ifdef _M_IX86
-	image = IMAGE_FILE_MACHINE_I386;
-	stackframe.AddrPC.Offset = context.Eip;
-	stackframe.AddrPC.Mode = AddrModeFlat;
-	stackframe.AddrFrame.Offset = context.Ebp;
-	stackframe.AddrFrame.Mode = AddrModeFlat;
-	stackframe.AddrStack.Offset = context.Esp;
-	stackframe.AddrStack.Mode = AddrModeFlat;
-#elif _M_X64
-    image = IMAGE_FILE_MACHINE_AMD64;
-	stackframe.AddrPC.Offset = context.Rip;
-	stackframe.AddrPC.Mode = AddrModeFlat;
-	stackframe.AddrFrame.Offset = context.Rsp;
-	stackframe.AddrFrame.Mode = AddrModeFlat;
-	stackframe.AddrStack.Offset = context.Rsp;
-	stackframe.AddrStack.Mode = AddrModeFlat;
-#elif _M_IA64
-	image = IMAGE_FILE_MACHINE_IA64;
-	stackframe.AddrPC.Offset = context.StIIP;
-	stackframe.AddrPC.Mode = AddrModeFlat;
-	stackframe.AddrFrame.Offset = context.IntSp;
-	stackframe.AddrFrame.Mode = AddrModeFlat;
-	stackframe.AddrBStore.Offset = context.RsBSP;
-	stackframe.AddrBStore.Mode = AddrModeFlat;
-	stackframe.AddrStack.Offset = context.IntSp;
-	stackframe.AddrStack.Mode = AddrModeFlat;
-#endif
+	STACKFRAME64 stackframe{};
+	const DWORD image = initializeStackFrame(stackframe, context);
 
 	// Loop through the entire stack
 	for (size_t i = 0; i < max_frames; i++) {
