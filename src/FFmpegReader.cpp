@@ -40,6 +40,7 @@ extern "C" {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
+#include "VulkanMemory.h"
 #ifndef __APPLE__
 #include "VulkanDecodeTrace.h"
 #endif
@@ -491,8 +492,8 @@ void FFmpegReader::Open() {
 #ifndef __APPLE__
 			intel_av1_on_cpu = codecId == AV_CODEC_ID_AV1 && hw_de_on &&
 				UseSoftwareForIntelAv1(ActiveGpuDevice().vendor, IntelVulkanWorkaroundsEnabled());
-			if (intel_av1_on_cpu && !intel_workaround_logged) {
-				intel_workaround_logged = true;
+			if (intel_av1_on_cpu && !decode_workaround_logged) {
+				decode_workaround_logged = true;
 				Logger::Instance()->Log(
 					"Intel Vulkan workaround: AV1 decodes on the CPU "
 					"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
@@ -535,12 +536,24 @@ void FFmpegReader::Open() {
 #ifndef __APPLE__
 					if (intel_av1_on_cpu)
 						hw_de_supported = 0;
+#ifdef __linux__
+					if (hw_de_supported && codecId == AV_CODEC_ID_H264 &&
+							UseSoftwareForNvidiaH264(ActiveGpuDevice().vendor, avcodec_version() >> 16)) {
+						hw_de_supported = 0;
+						if (!decode_workaround_logged) {
+							decode_workaround_logged = true;
+							Logger::Instance()->Log(
+								"NVIDIA Vulkan workaround: decoding H.264 on CPU with Linux libavcodec 60 "
+								"to avoid a native crash (#6299)", Logger::LevelInfo);
+						}
+					}
+#endif
 					if (hw_de_supported && codecId == AV_CODEC_ID_H264 &&
 						H264HasCustomScalingMatrix(pStream->codecpar->extradata, pStream->codecpar->extradata_size) &&
 						UseSoftwareForIntelH264(ActiveGpuDevice().vendor, true, IntelVulkanWorkaroundsEnabled())) {
 						hw_de_supported = 0;
-						if (!intel_workaround_logged) {
-							intel_workaround_logged = true;
+						if (!decode_workaround_logged) {
+							decode_workaround_logged = true;
 							Logger::Instance()->Log(
 								"Intel Vulkan workaround: H.264 with custom scaling matrices decodes on the CPU "
 								"(OPENSHOT_INTEL_VULKAN_WORKAROUNDS=0 disables this): " + path,
@@ -1566,8 +1579,10 @@ std::shared_ptr<Frame> FFmpegReader::GetFrame(int64_t requested_frame) {
 #endif
 
 #if USE_HW_ACCEL && defined(OPENSHOT_ENABLE_GPU_FRAME)
-		// A lost GPU device cannot decode; reopen this reader on the CPU.
-		if (hw_de_on && !force_sw_decode && VulkanDeviceLost()) {
+		// Drain active decoders too. Otherwise they keep allocating surfaces
+		// even after the compositor has moved new work to the CPU.
+		if (hw_de_on && !force_sw_decode && (VulkanDeviceLost() ||
+				(hw_de_supported && vulkan_memory::UnderPressure()))) {
 			hw_decode_failed = true;
 			ReopenWithoutHardwareDecode(requested_frame);
 		}
@@ -2218,12 +2233,12 @@ bool FFmpegReader::ReopenWithoutHardwareDecode(int64_t requested_frame) {
 		"video_packets_decoded", packet_status.video_decoded,
 		"hw_decode_error_count", hw_decode_error_count);
 
-	bool device_lost = false;
+	bool gpu_unavailable = false;
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
-	device_lost = VulkanDeviceLost();
+	gpu_unavailable = VulkanDeviceLost() || vulkan_memory::UnderPressure();
 #endif
 	const bool retry_hardware = ChooseHardwareDecodeRecovery(
-		hw_decode_hard_failure, hw_decode_retried, device_lost) == HardwareDecodeRecovery::RetryHardware;
+		hw_decode_hard_failure, hw_decode_retried, gpu_unavailable) == HardwareDecodeRecovery::RetryHardware;
 	if (retry_hardware)
 		hw_decode_retried = true;
 	else

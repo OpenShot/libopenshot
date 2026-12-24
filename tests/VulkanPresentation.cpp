@@ -140,6 +140,14 @@ public:
         }
     }
 };
+class InlinePreview : public Preview {
+    Q_OBJECT
+public slots:
+    void gpu_fallback_image(QImage image) {
+        cpuImage = image;
+        ++cpuDeliveries;
+    }
+};
 struct Frames {
     AVBufferRef* device = nullptr;
     AVBufferRef* pool = nullptr;
@@ -380,7 +388,7 @@ TEST_CASE("Vulkan preview discards stale CPU callbacks and survives fallback exp
     CheckDockLifecycle(true, nullptr, true);
 }
 
-TEST_CASE("Vulkan preview CPU fallback owns readback pixels at laptop preview sizes", "[vulkan][presentation][fallback]") {
+static void CheckCpuFallback(bool immediate) {
     if (!openshot::VulkanRenderingEnabled()) {
         WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
         return;
@@ -415,7 +423,8 @@ TEST_CASE("Vulkan preview CPU fallback owns readback pixels at laptop preview si
     char* argv[] = {name, nullptr};
     QApplication app(argc, argv);
     QMainWindow window;
-    Preview preview;
+    std::unique_ptr<Preview> owner(immediate ? new InlinePreview : new Preview);
+    auto& preview = *owner;
     window.setCentralWidget(&preview);
     window.resize(400, 300);
     window.show();
@@ -437,11 +446,18 @@ TEST_CASE("Vulkan preview CPU fallback owns readback pixels at laptop preview si
             openshot::ReleaseVulkanUploads();
             artwork = QImage();
             preview.presenter.Present(frame);
-            preview.grabFramebuffer();
+            // No event processing between the failed native draw and the
+            // first painted image. A queued-only fallback leaves this blank.
+            preview.cpuImage = QImage();
+            const auto firstPaint = preview.grabFramebuffer();
+            REQUIRE_FALSE(firstPaint.isNull());
+            if (immediate) {
+                CHECK(firstPaint.pixelColor(firstPaint.width() / 2, firstPaint.height() / 2) == QColor(Qt::red));
+                CHECK(preview.cpuDeliveries == deliveries + 1);
+            }
             CHECK_FALSE(preview.nativeDraw);
             CHECK(preview.presenter.FallbackReason().find("OPENSHOT_PRESENTATION_BACKEND=cpu") != std::string::npos);
-            // GetImage must own the converted pixels after the Vulkan surface
-            // and the original Frame are released before queued UI delivery.
+            // Neither path should require that the caller keep the frame alive.
             CHECK_FALSE(frame->GetDeferredImage());
             frame.reset();
             QCoreApplication::processEvents();
@@ -463,6 +479,16 @@ TEST_CASE("Vulkan preview CPU fallback owns readback pixels at laptop preview si
     CHECK(preview.presenter.NativeDraws() == 0);
     CHECK(openshot::VulkanFrameReadbackCount() == readbacks + 8);
 }
+
+TEST_CASE("Vulkan preview CPU fallback owns readback pixels at laptop preview sizes", "[vulkan][presentation][fallback]") {
+    CheckCpuFallback(false);
+}
+
+#ifndef __APPLE__
+TEST_CASE("Vulkan fallback paints the current image before queued events", "[vulkan][presentation][fallback]") {
+    CheckCpuFallback(true);
+}
+#endif
 
 TEST_CASE("Vulkan presentation validates external export capabilities", "[vulkan][presentation]") {
     VkExternalBufferProperties buffer{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};

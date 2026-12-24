@@ -1085,6 +1085,15 @@ TEST_CASE( "A reader with a failing hardware decoder retries once, then decodes 
 
 #endif // USE_HW_ACCEL
 
+TEST_CASE("Linux NVIDIA H.264 protection targets libavcodec 60", "[libopenshot][ffmpegreader][hardware]")
+{
+	CHECK(UseSoftwareForNvidiaH264("NVIDIA", 60));
+	CHECK_FALSE(UseSoftwareForNvidiaH264("NVIDIA", 61));
+	CHECK_FALSE(UseSoftwareForNvidiaH264("AMD", 60));
+	CHECK_FALSE(UseSoftwareForNvidiaH264("Intel", 60));
+	CHECK_FALSE(UseSoftwareForNvidiaH264("", 60));
+}
+
 TEST_CASE( "Streams Intel's Vulkan decoder gets wrong decode on the CPU on Intel GPUs", "[libopenshot][ffmpegreader][hardware]" )
 {
 	// Only an unsupported function counts as a decoder that cannot decode.
