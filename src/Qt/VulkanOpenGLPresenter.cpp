@@ -336,7 +336,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             widget->update();
         }
     }
-    void fallback() {
+    void fallback(bool painting = false) {
         if (!fallback_delivered && frame && widget) {
             fallback_delivered = true;
             ++fallback_frames;
@@ -353,6 +353,17 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             try {
                 checkpoint("GetImage begin");
                 const QImage image = *frame->GetImage();
+                // Draw runs on the widget thread. The background was already
+                // cleared, so provide the pixels for this paint before returning.
+                // The slot only stores an image. Calling present() directly here
+                // would clear the presenter and schedule another paint.
+                if (painting && !image.isNull() && widget && widget->thread() == QThread::currentThread()
+                        && widget->metaObject()->indexOfMethod("gpu_fallback_image(QImage)") >= 0
+                        && QMetaObject::invokeMethod(widget, "gpu_fallback_image", Qt::DirectConnection,
+                                                     Q_ARG(QImage, image))) {
+                    checkpoint("image ready for current paint");
+                    return;
+                }
                 checkpoint("GetImage complete; queue delivery");
                 // A newer native frame may arrive before this queued CPU image.
                 // VideoWidget::present clears the presenter, so stale callbacks
@@ -1068,7 +1079,7 @@ bool VulkanOpenGLPresenter::Draw(int x, int y, int width, int height) {
                 std::to_string(delay.count()) + " ms: " + error.what(), Logger::LevelWarning);
         }
     }
-    impl->fallback();
+    impl->fallback(true);
     return false;
 }
 int VulkanOpenGLPresenter::Width() const { return impl->frame ? impl->frame->GetWidth() : 0; }
