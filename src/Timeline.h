@@ -282,6 +282,10 @@ namespace openshot {
 		/// Apply global/timeline effects to the source frame (if any)
 		std::shared_ptr<openshot::Frame> apply_effects(std::shared_ptr<openshot::Frame> frame, int64_t timeline_frame_number, int layer, TimelineInfoStruct* options);
 
+		/// Fast viewport: can every timeline effect (transition) that touches the clip image
+		/// on this layer and frame work on part of that image?
+		bool EffectsSupportViewport(int64_t timeline_frame_number, int layer);
+
 		/// Apply the timeline's framerate and samplerate to all clips
 		void ApplyMapperToClips();
 

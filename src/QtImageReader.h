@@ -14,6 +14,7 @@
 #define OPENSHOT_QIMAGE_READER_H
 
 #include <memory>
+#include <vector>
 #include <string>
 
 #include <QString>
@@ -79,6 +80,8 @@ namespace openshot
 		std::shared_ptr<QImage> cached_image;	///> Scaled for performance
 		bool is_open;	///> Is Reader opened
 		QSize max_size;	///> Current max_size as calculated with Clip properties
+		std::vector<std::shared_ptr<QImage>> viewport_levels;	///> Fast viewport: the image at full size, then half, quarter...
+		QSize viewport_svg_size;	///> Fast viewport: size the SVG was last rasterized at
 
 #if RESVG_VERSION_MIN(0, 11)
         ResvgOptions resvg_options;
@@ -118,6 +121,22 @@ namespace openshot
 		/// @returns The requested frame (containing the image)
 		/// @param requested_frame The frame number that is requested.
 		std::shared_ptr<Frame> GetFrame(int64_t requested_frame) override;
+
+		/// @brief Fast viewport: get only part of the image.
+		///
+		/// Used when a clip shows a small area of a large (or greatly enlarged)
+		/// image, so the whole enlarged image never has to be built. The returned
+		/// frame holds a copy of the wanted area plus a small margin, and reports
+		/// the exact area it covers through Frame::ViewportRect().
+		///
+		/// @param requested_frame The frame number that is requested.
+		/// @param rect The wanted area, in info.width x info.height units.
+		/// @param density The image pixels needed per unit. Photos are never
+		///        enlarged here: the clip's transform enlarges them when it paints.
+		std::shared_ptr<Frame> GetViewportFrame(int64_t requested_frame, QRectF rect, double density);
+
+		/// The size GetFrame() would build its image at for the parent clip
+		QSize RequestedSize() { return calculate_max_size(); }
 
 		/// Determine if reader is open or closed
 		bool IsOpen() override { return is_open; };

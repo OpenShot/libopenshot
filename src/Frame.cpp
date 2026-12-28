@@ -108,6 +108,8 @@ void Frame::DeepCopy(const Frame& other)
 	color = other.color;
 	max_audio_sample = other.max_audio_sample;
 	audio_is_increasing = other.audio_is_increasing;
+	viewport_source_size = other.viewport_source_size;
+	viewport_rect = other.viewport_rect;
 
 	if (other.image)
 		image = std::make_shared<QImage>(*(other.image));

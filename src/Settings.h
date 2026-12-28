@@ -133,6 +133,10 @@ namespace openshot {
 		/// rejected). There is no "unlimited" value.
 		int MAX_IMAGE_DIMENSION = 16000;
 
+		/// Fast viewport: when a clip shows a small part of a large still image,
+		/// build only the visible part instead of the whole enlarged image.
+		bool FAST_VIEWPORT = true;
+
 		/// Return MAX_IMAGE_DIMENSION limited to the range the image libraries support
 		int EffectiveMaxImageDimension() const;
 

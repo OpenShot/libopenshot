@@ -41,6 +41,8 @@ namespace openshot
 
 	protected:
 		bool HandlesMaskInternally() const override { return true; }
+		/// A reader mask is placed using the frame's viewport; a generated mask is not
+		bool SupportsViewport() const override { return MaskSourceId().empty(); }
 
 	public:
         bool RendersOnVulkan() const override { return true; }

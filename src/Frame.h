@@ -35,6 +35,8 @@
 
 #include <QColor>
 #include <QImage>
+#include <QRectF>
+#include <QSize>
 
 class QApplication;
 
@@ -99,6 +101,8 @@ namespace openshot
 		std::shared_ptr<const FrameImage> deferred_image;
 #endif
 		std::shared_ptr<QImage> wave_image;
+		QSize viewport_source_size; ///< Fast viewport: size of the whole source image (empty when unused)
+		QRectF viewport_rect; ///< Fast viewport: the part of the source image this frame holds
 
 		std::shared_ptr<QApplication> previewApp;
 		mutable std::recursive_mutex addingImageMutex;
@@ -127,6 +131,18 @@ namespace openshot
 		bool has_audio_data; ///< This frame has been loaded with audio data
 		bool has_image_data; ///< This frame has been loaded with pixel data
 
+		/// Fast viewport: mark this frame's image as holding only part of a larger
+		/// source image. @param source_size is the size of the whole source image,
+		/// and @param rect is the part of it (in the same units) that this image covers.
+		void SetViewport(QSize source_size, QRectF rect) { viewport_source_size = source_size; viewport_rect = rect; }
+		/// Fast viewport: this frame's image is a whole image again
+		void ClearViewport() { viewport_source_size = QSize(); viewport_rect = QRectF(); }
+		/// Fast viewport: does this frame's image hold only part of its source image?
+		bool HasViewport() const { return !viewport_source_size.isEmpty(); }
+		/// Fast viewport: size of the whole source image
+		QSize ViewportSourceSize() const { return viewport_source_size; }
+		/// Fast viewport: the part of the source image this frame's image covers
+		QRectF ViewportRect() const { return viewport_rect; }
 
 #if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(SWIG)
 		/// Attach an immutable deferred image without materializing CPU pixels.

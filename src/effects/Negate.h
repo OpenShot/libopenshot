@@ -35,6 +35,8 @@ namespace openshot
 	{
 	public:
 		bool RendersOnVulkan() const override { return true; }
+		/// Every pixel is changed on its own, so part of an image works the same
+		bool SupportsViewport() const override { return true; }
 
 		/// Default constructor
 		Negate();

@@ -511,8 +511,18 @@ std::shared_ptr<Frame> Clip::GetFrame(std::shared_ptr<openshot::Frame> backgroun
 		// Get frame object
 		std::shared_ptr<Frame> frame = NULL;
 
+		// Fast viewport: a clip showing a small part of a large still image only
+		// needs that part, at the size of the timeline frame it is painted on.
+		QRectF viewport_rect;
+		double viewport_density = 0.0;
+		const bool use_viewport = background_frame && viewport_request(
+			clip_frame_number, background_frame->number,
+			QSize(background_frame->GetWidth(), background_frame->GetHeight()),
+			options, viewport_rect, viewport_density);
+
 		// Generate clip frame
-		frame = GetOrCreateFrame(clip_frame_number);
+		frame = GetOrCreateFrame(clip_frame_number, true,
+								 use_viewport ? &viewport_rect : nullptr, viewport_density);
 
 		// Get frame size and frame #
 		int64_t timeline_frame_number = clip_frame_number;
@@ -544,12 +554,17 @@ std::shared_ptr<Frame> Clip::GetFrame(std::shared_ptr<openshot::Frame> backgroun
 
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 		// Timeline layers only need the composited result, so skip the separate transform pass
-		if (options && background_frame && apply_vulkan_layer(frame, background_frame, timeline_size))
+		if (options && background_frame && apply_vulkan_layer(frame, background_frame, timeline_size)) {
+			frame->ClearViewport();
 			return frame;
+		}
 #endif
 
 		// Apply keyframe / transforms to current clip image
 		apply_keyframes(frame, timeline_size);
+
+		// The frame now holds a whole timeline sized image
+		frame->ClearViewport();
 
 		// Apply effects AFTER applying keyframes (if any local or global effects are used)
 		apply_effects(frame, timeline_frame_number, options, false);
@@ -782,7 +797,8 @@ int64_t Clip::adjust_frame_number_minimum(int64_t frame_number)
 }
 
 // Get or generate a blank frame
-std::shared_ptr<Frame> Clip::GetOrCreateFrame(int64_t number, bool enable_time)
+std::shared_ptr<Frame> Clip::GetOrCreateFrame(int64_t number, bool enable_time,
+											  const QRectF* viewport_rect, double viewport_density)
 {
 	try {
 		// Init to requested frame
@@ -807,9 +823,22 @@ std::shared_ptr<Frame> Clip::GetOrCreateFrame(int64_t number, bool enable_time)
 
 		// Attempt to get a frame (but this could fail if a reader has just been closed)
 		if (reader->info.has_single_image) gpu_metrics::Record(gpu_metrics::ImageSource);
-		auto reader_frame = reader->GetFrame(clip_frame_number);
+		std::shared_ptr<Frame> reader_frame;
+		if (viewport_rect) {
+			// Fast viewport: ask the still image for only the visible part. A still
+			// image is the same on every frame and has no audio, so there is nothing
+			// for a frame mapper to do here.
+			ReaderBase* source = reader;
+			if (auto* mapper = dynamic_cast<FrameMapper*>(source))
+				source = mapper->Reader();
+			reader_frame = static_cast<QtImageReader*>(source)->GetViewportFrame(
+				clip_frame_number, *viewport_rect, viewport_density);
+		} else {
+			reader_frame = reader->GetFrame(clip_frame_number);
+			if (reader_frame)
+				source_raster_size = QSize(reader_frame->GetWidth(), reader_frame->GetHeight());
+		}
 		if (reader_frame) {
-            source_raster_size = QSize(reader_frame->GetWidth(), reader_frame->GetHeight());
 			// Override frame # (due to time-mapping might change it)
 			reader_frame->number = number;
 			reader_frame->SetAudioDirection(is_increasing);
@@ -1964,14 +1993,31 @@ QSize Clip::scale_size(QSize source_size, ScaleType source_scale, int target_wid
 // Get QTransform from keyframes
 QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int height)
 {
+	if (frame->HasViewport()) {
+		// Fast viewport: place the whole source image as usual, then move and scale
+		// this frame's image onto the part of the source it holds.
+		const QSize source = frame->ViewportSourceSize();
+		const QRectF rect = frame->ViewportRect();
+		QTransform transform = get_transform(frame->number, source, source, width, height);
+		transform.translate(rect.x(), rect.y());
+		transform.scale(rect.width() / std::max(1, frame->GetWidth()),
+						rect.height() / std::max(1, frame->GetHeight()));
+		return transform;
+	}
+
 	// Transform geometry does not require CPU pixels for a deferred surface.
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 	const QSize source_dimensions(frame->GetWidth(), frame->GetHeight());
 #else
 	const QSize source_dimensions = frame->GetImage()->size();
 #endif
+	return get_transform(frame->number, source_dimensions, source_raster_size, width, height);
+}
 
-	const double margin_value = std::max(0.0, std::min(0.5, margin.GetValue(frame->number)));
+// Get QTransform from keyframes, for a source image of the given size
+QTransform Clip::get_transform(int64_t frame_number, QSize source_dimensions, QSize raster_size, int width, int height)
+{
+	const double margin_value = std::max(0.0, std::min(0.5, margin.GetValue(frame_number)));
 	const double margin_pixels = margin_value * std::min(width, height);
 	const double layout_x = margin_pixels;
 	const double layout_y = margin_pixels;
@@ -1990,15 +2036,15 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
             const double detail = Waveform() ? waveform_detail : static_cast<QtTextReader*>(source)->DetailScale();
 			source_size = QSize(std::max(1, int(std::round(source_size.width() / detail))),
 			                    std::max(1, int(std::round(source_size.height() / detail))));
-        } else if (!scale_none_legacy && !source_raster_size.isEmpty() &&
+        } else if (!scale_none_legacy && !raster_size.isEmpty() &&
                    (dynamic_cast<QtImageReader*>(source) || dynamic_cast<FFmpegReader*>(source))) {
             // Reader detail may change after a drag; SCALE_NONE must retain its
             // logical source size instead of applying the extra raster scale twice.
             // The independent compatibility flag preserves imported project bounds.
             auto* parent = static_cast<Timeline*>(timeline);
             const double preview = parent && parent->info.width > 0 ? width / double(parent->info.width) : 1.0;
-            source_size = QSize(std::max(1, int(std::round(source_size.width() * source->info.width * preview / source_raster_size.width()))),
-                                std::max(1, int(std::round(source_size.height() * source->info.height * preview / source_raster_size.height()))));
+            source_size = QSize(std::max(1, int(std::round(source_size.width() * source->info.width * preview / raster_size.width()))),
+                                std::max(1, int(std::round(source_size.height() * source->info.height * preview / raster_size.height()))));
         }
 	}
 
@@ -2015,7 +2061,7 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
 	if (GetParentClip()){
         // Get the start trim position of the parent clip
         long parent_start_offset = parentClipObject->Start() * info.fps.ToDouble();
-        long parent_frame_number = frame->number + parent_start_offset;
+        long parent_frame_number = frame_number + parent_start_offset;
 
 		// Get parent object's properties (Clip)
 		parentObject_location_x = parentClipObject->location_x.GetValue(parent_frame_number);
@@ -2035,7 +2081,7 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
         {
             // Get the start trim position of the parent clip
             long parent_start_offset = parentClip->Start() * info.fps.ToDouble();
-            long parent_frame_number = frame->number + parent_start_offset;
+            long parent_frame_number = frame_number + parent_start_offset;
 
             // Access the parentTrackedObject's properties
             std::map<std::string, float> trackedObjectProperties = parentTrackedObject->GetBoxValues(parent_frame_number);
@@ -2065,8 +2111,8 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
 	float y = 0.0; // top
 
 	// Adjust size for scale x and scale y
-	float sx = scale_x.GetValue(frame->number); // percentage X scale
-	float sy = scale_y.GetValue(frame->number); // percentage Y scale
+	float sx = scale_x.GetValue(frame_number); // percentage X scale
+	float sy = scale_y.GetValue(frame_number); // percentage Y scale
 
 	// Change clip's scale to parentObject's scale
 	if(parentObject_scale_x != 0.0 && parentObject_scale_y != 0.0){
@@ -2121,7 +2167,7 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
 	// Debug output
 	Logger::Instance()->AppendDebugMethod(
 		"Clip::get_transform (Gravity)",
-		"frame->number", frame->number,
+		"frame->number", frame_number,
 		"source_clip->gravity", gravity,
 		"scaled_source_width", scaled_source_width,
 		"scaled_source_height", scaled_source_height);
@@ -2129,9 +2175,9 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
 	QTransform transform;
 
 	/* LOCATION, ROTATION, AND SCALE */
-	float r = rotation.GetValue(frame->number) + parentObject_rotation; // rotate in degrees
-	float location_x_value = location_x.GetValue(frame->number) + parentObject_location_x;
-	float location_y_value = location_y.GetValue(frame->number) + parentObject_location_y;
+	float r = rotation.GetValue(frame_number) + parentObject_rotation; // rotate in degrees
+	float location_x_value = location_x.GetValue(frame_number) + parentObject_location_x;
+	float location_y_value = location_y.GetValue(frame_number) + parentObject_location_y;
 	auto location_offset = [](float location, float anchored_position, float canvas_size, float clip_size) {
 		if (location < 0.0f) {
 			return location * (anchored_position + clip_size);
@@ -2151,15 +2197,15 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
 		x += width * location_x_value;
 		y += height * location_y_value;
 	}
-	float shear_x_value = shear_x.GetValue(frame->number) + parentObject_shear_x;
-	float shear_y_value = shear_y.GetValue(frame->number) + parentObject_shear_y;
-	float origin_x_value = origin_x.GetValue(frame->number);
-	float origin_y_value = origin_y.GetValue(frame->number);
+	float shear_x_value = shear_x.GetValue(frame_number) + parentObject_shear_x;
+	float shear_y_value = shear_y.GetValue(frame_number) + parentObject_shear_y;
+	float origin_x_value = origin_x.GetValue(frame_number);
+	float origin_y_value = origin_y.GetValue(frame_number);
 
 	// Transform source image (if needed)
 	Logger::Instance()->AppendDebugMethod(
 		"Clip::get_transform (Build QTransform - if needed)",
-		"frame->number", frame->number,
+		"frame->number", frame_number,
 		"x", x, "y", y,
 		"r", r,
 		"sx", sx, "sy", sy);
@@ -2185,6 +2231,58 @@ QTransform Clip::get_transform(std::shared_ptr<Frame> frame, int width, int heig
 	}
 
 	return transform;
+}
+
+// Fast viewport: decide if this frame can be built from only the visible part of a still image
+bool Clip::viewport_request(int64_t frame_number, int64_t timeline_frame_number, QSize canvas_size,
+							TimelineInfoStruct* options, QRectF& rect, double& density)
+{
+	if (!Settings::Instance()->FAST_VIEWPORT || !options || !timeline || canvas_size.isEmpty())
+		return false;
+
+	// Only a plain still image qualifies. Everything else keeps the whole image.
+	if (Waveform() || display != FRAME_DISPLAY_NONE || time.GetLength() > 1 ||
+		has_video.GetInt(frame_number) == 0 || corner_radius.GetValue(frame_number) > 0.0)
+		return false;
+	ReaderBase* source = reader;
+	if (auto* mapper = dynamic_cast<FrameMapper*>(source))
+		source = mapper->Reader();
+	auto* still = dynamic_cast<QtImageReader*>(source);
+	if (!still || !still->IsOpen() || still->info.width <= 0 || still->info.height <= 0)
+		return false;
+
+	// Effects applied to the clip image must know how to work on part of it
+	for (auto effect : effects) {
+		if (effect->info.apply_before_clip && !effect->CanProcessViewport())
+			return false;
+	}
+	if (!static_cast<Timeline*>(timeline)->EffectsSupportViewport(timeline_frame_number, Layer()))
+		return false;
+
+	// Not worth it unless the whole image would be much larger than the timeline frame
+	const QSize whole = still->RequestedSize();
+	if (int64_t(whole.width()) * whole.height() <= 2 * int64_t(canvas_size.width()) * canvas_size.height())
+		return false;
+
+	// Find the part of the source image that lands on the timeline frame
+	const QSize source_size(still->info.width, still->info.height);
+	const QTransform transform = get_transform(frame_number, source_size, source_size,
+											   canvas_size.width(), canvas_size.height());
+	bool invertible = false;
+	const QTransform inverse = transform.inverted(&invertible);
+	if (!invertible)
+		return false;
+	const QRectF source_rect(0, 0, source_size.width(), source_size.height());
+	rect = inverse.mapRect(QRectF(0, 0, canvas_size.width(), canvas_size.height())).intersected(source_rect);
+	if (rect.isEmpty()) {
+		// Nothing is visible: any tiny part will do
+		rect = QRectF(0, 0, 1, 1);
+	}
+
+	// Timeline pixels drawn per source unit, along the more detailed axis
+	density = std::max(std::hypot(transform.m11(), transform.m12()),
+					   std::hypot(transform.m21(), transform.m22()));
+	return std::isfinite(density) && density > 0.0;
 }
 
 // Adjust frame number for Clip position and start (which can result in a different number)

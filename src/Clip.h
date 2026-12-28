@@ -179,11 +179,20 @@ namespace openshot {
 		/// Get QTransform from keyframes
 		QTransform get_transform(std::shared_ptr<Frame> frame, int width, int height);
 
+		/// Get QTransform from keyframes, for a source image of the given size
+		QTransform get_transform(int64_t frame_number, QSize source_dimensions, QSize raster_size, int width, int height);
+
+		/// Fast viewport: decide if this frame can be built from only the visible part
+		/// of a still image, and work out which part (rect) and how much detail (density).
+		bool viewport_request(int64_t frame_number, int64_t timeline_frame_number, QSize canvas_size,
+							  TimelineInfoStruct* options, QRectF& rect, double& density);
+
 		/// Get file extension
 		static std::string get_file_extension(std::string path);
 
 		/// Get a frame object or create a blank one
-		std::shared_ptr<openshot::Frame> GetOrCreateFrame(int64_t number, bool enable_time=true);
+		std::shared_ptr<openshot::Frame> GetOrCreateFrame(int64_t number, bool enable_time=true,
+														   const QRectF* viewport_rect=nullptr, double viewport_density=0.0);
 
 		/// Determine the frames-per-second context used for timeline playback
 		double resolve_timeline_fps() const;
