@@ -173,6 +173,37 @@ software packages available to download and install.
                         
 ```
 
+On openSUSE, the equivalent packages are available from the main repository:
+
+```
+   sudo zypper install cmake \
+                        libX11-devel \
+                        alsa-devel \
+                        libavcodec-devel \
+                        libavdevice-devel \
+                        libavfilter-devel \
+                        libavformat-devel \
+                        libavutil-devel \
+                        libswscale-devel \
+                        babl-devel \
+                        libfdk-aac-devel \
+                        freetype2-devel \
+                        jsoncpp-devel \
+                        libMagick++-devel \
+                        pipewire-devel \
+                        libXcursor-devel \
+                        libXinerama-devel \
+                        libXrandr-devel \
+                        pkg-config \
+                        python3-devel \
+                        libqt5-qtbase-devel \
+                        libqt5-qtmultimedia-devel \
+                        swig \
+                        xdg-desktop-portal \
+                        xdg-desktop-portal-gtk \
+                        python3-qtwebengine-qt5
+```
+
 If you want to build against Qt6 on Ubuntu 24.04 or newer, install the Qt6 dev stack instead and configure with the default `USE_QT6=AUTO` (prefers Qt6 when available) or `-DUSE_QT6=ON` to force it:
 
 ```
