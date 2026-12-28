@@ -17,6 +17,7 @@
 #include <sstream>
 
 #include "QtImageReader.h"
+#include "Settings.h"
 #include "Clip.h"
 #include "Exceptions.h"
 #include "Frame.h"
@@ -181,5 +182,40 @@ TEST_CASE("Artwork resolution follows maximum animation scale and preview size",
     CHECK(reader.GetFrame(1)->GetWidth()==512);
     timeline.preview_width=timeline.preview_height=64;
     CHECK(reader.GetFrame(1)->GetWidth()==256);
+    timeline.Close();
+}
+
+TEST_CASE("Huge clip scale cannot request an image past the size limit", "[libopenshot][qtimagereader]") {
+    QTemporaryDir directory;
+    const auto path=directory.filePath("square.png");
+    QImage image(64,64,QImage::Format_RGBA8888_Premultiplied);
+    image.fill(Qt::red);
+    REQUIRE(image.save(path));
+    // A small limit exercises the bound without allocating a large image
+    auto* settings=Settings::Instance();
+    const int original=settings->MAX_IMAGE_DIMENSION;
+    settings->MAX_IMAGE_DIMENSION=400;
+    QtImageReader reader(path.toStdString());
+    Clip clip(&reader);
+    // 108 x 250 = 27000: the frame size reported in OpenShot/openshot-qt#6293
+    clip.scale_x=Keyframe(250.0);
+    clip.scale_y=Keyframe(250.0);
+    Timeline timeline(108,192,Fraction(30,1),48000,2,LAYOUT_STEREO);
+    timeline.AddClip(&clip);
+    timeline.Open();
+    clip.Reader()->Open();
+    CHECK(reader.GetFrame(1)->GetImage()->size()==QSize(400,400));
+    // An absurd scale must not overflow the size calculation and drop the image
+    for (const auto mode : {SCALE_FIT, SCALE_CROP, SCALE_NONE}) {
+        clip.scale=mode;
+        clip.scale_x=Keyframe(100000000.0);
+        clip.scale_y=Keyframe(100000000.0);
+        // Crop mode sizes one side from the canvas, so it can stay below the limit
+        const QSize size=reader.GetFrame(1)->GetImage()->size();
+        CHECK(size.width()==size.height());
+        CHECK(size.width()>=192);
+        CHECK(size.width()<=400);
+    }
+    settings->MAX_IMAGE_DIMENSION=original;
     timeline.Close();
 }

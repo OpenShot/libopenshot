@@ -125,6 +125,20 @@ namespace openshot {
 		/// Legacy native debug-to-stderr switch (explicit Logger levels take precedence)
 		bool DEBUG_TO_STDERR = false;
 
+		/// Longest side (in pixels) of any image the library builds: a scaled or
+		/// rasterized picture, SVG, video frame, text box or waveform. Scaled-up
+		/// clips request larger source images to stay sharp, and this keeps one
+		/// image from needing gigabytes of memory. 16000 covers 16K frames and is
+		/// the largest round size FFmpeg accepts for a square GPU image (16384 is
+		/// rejected). There is no "unlimited" value.
+		int MAX_IMAGE_DIMENSION = 16000;
+
+		/// Return MAX_IMAGE_DIMENSION limited to the range the image libraries support
+		int EffectiveMaxImageDimension() const;
+
+		/// Shrink a requested image size to respect MAX_IMAGE_DIMENSION
+		void BoundImageSize(int& width, int& height) const;
+
 		/// Return the effective OpenMP worker budget used by libopenshot heuristics
 		int EffectiveOMPThreads() const;
 

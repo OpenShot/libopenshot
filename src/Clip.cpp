@@ -29,6 +29,7 @@
 #include <cstring>
 #endif
 #include "QtImageReader.h"
+#include "Settings.h"
 #include "QtTextReader.h"
 #include "ChunkReader.h"
 #include "DummyReader.h"
@@ -1885,7 +1886,7 @@ void Clip::apply_waveform(std::shared_ptr<Frame> frame, QSize timeline_size) {
     }
     if (!transforming) {
         const double maximum = std::max({1.0, double(scale_x.GetMaxPoint().co.Y), double(scale_y.GetMaxPoint().co.Y)});
-        waveform_detail = std::min(maximum, std::max(1.0, 8192.0 / std::max(timeline_size.width(), timeline_size.height())));
+        waveform_detail = std::min(maximum, std::max(1.0, double(Settings::Instance()->EffectiveMaxImageDimension()) / std::max(timeline_size.width(), timeline_size.height())));
     }
     const QSize raster_size(std::max(1, int(std::round(timeline_size.width() * waveform_detail))),
                             std::max(1, int(std::round(timeline_size.height() * waveform_detail))));

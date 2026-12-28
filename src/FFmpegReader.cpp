@@ -2398,6 +2398,9 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 
 	Clip *parent = static_cast<Clip *>(ParentClip());
 	if (parent) {
+		// A scale past the image size limit cannot add detail, and an absurd one
+		// would overflow the integer sizes calculated below
+		const float max_useful_scale = Settings::Instance()->EffectiveMaxImageDimension();
 		if (parent->ParentTimeline()) {
 			// Set max width/height based on parent clip's timeline (if attached to a timeline)
 			max_width = parent->ParentTimeline()->preview_width;
@@ -2405,15 +2408,15 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 		}
 		if (parent->scale == SCALE_FIT || parent->scale == SCALE_STRETCH) {
 			// Best fit or Stretch scaling (based on max timeline size * scaling keyframes)
-			float max_scale_x = parent->scale_x.GetMaxPoint().co.Y;
-			float max_scale_y = parent->scale_y.GetMaxPoint().co.Y;
+			float max_scale_x = std::min<float>(parent->scale_x.GetMaxPoint().co.Y, max_useful_scale);
+			float max_scale_y = std::min<float>(parent->scale_y.GetMaxPoint().co.Y, max_useful_scale);
 			max_width = std::max(float(max_width), max_width * max_scale_x);
 			max_height = std::max(float(max_height), max_height * max_scale_y);
 
 		} else if (parent->scale == SCALE_CROP) {
 			// Cropping scale mode (based on max timeline size * cropped size * scaling keyframes)
-			float max_scale_x = parent->scale_x.GetMaxPoint().co.Y;
-			float max_scale_y = parent->scale_y.GetMaxPoint().co.Y;
+			float max_scale_x = std::min<float>(parent->scale_x.GetMaxPoint().co.Y, max_useful_scale);
+			float max_scale_y = std::min<float>(parent->scale_y.GetMaxPoint().co.Y, max_useful_scale);
 			QSize width_size(max_width * max_scale_x,
 							 round(max_width / (float(info.width) / float(info.height))));
 			QSize height_size(round(max_height / (float(info.height) / float(info.width))),
@@ -2436,8 +2439,8 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 				Timeline *t = (Timeline *) parent->ParentTimeline();
 				preview_ratio = t->preview_width / float(t->info.width);
 			}
-			float max_scale_x = parent->scale_x.GetMaxPoint().co.Y;
-			float max_scale_y = parent->scale_y.GetMaxPoint().co.Y;
+			float max_scale_x = std::min<float>(parent->scale_x.GetMaxPoint().co.Y, max_useful_scale);
+			float max_scale_y = std::min<float>(parent->scale_y.GetMaxPoint().co.Y, max_useful_scale);
 			max_width = info.width * max_scale_x * preview_ratio;
 			max_height = info.height * max_scale_y * preview_ratio;
 		}
@@ -2456,6 +2459,9 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 			max_height = bounded_size.height();
 		}
 	}
+
+	// Keep one decoded frame within the configured image size limit
+	Settings::Instance()->BoundImageSize(max_width, max_height);
 
 	// Max-size calculations above are in display-oriented coordinates. Scaling
 	// happens before orientation is applied, so swap the decode bounds for
