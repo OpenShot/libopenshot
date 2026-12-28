@@ -12,6 +12,7 @@
 
 #include "openshot_catch.h"
 #include "QtTextReader.h"
+#include "Settings.h"
 #include "Clip.h"
 #include "Timeline.h"
 #include "FrameMapper.h"
@@ -547,5 +548,37 @@ TEST_CASE("Text rounds background corners and spaces lines", "[libopenshot][qtte
     reader.SetJsonValue(data);
     CHECK(reader.GetFrame(1)->GetImage()->pixelColor(1, 1).alpha() == 255);
     CHECK(reader.GetFrame(11)->GetImage()->pixelColor(1, 1).alpha() == 0);
+    reader.Close();
+}
+
+TEST_CASE("Scaled-up text stops at the image size limit", "[libopenshot][qttextreader]")
+{
+    TextTestApplication application;
+    QtTextReader reader;
+    Json::Value data = reader.JsonValue();
+    data["width"] = 320;
+    data["height"] = 60;
+    data["text"] = "Limit";
+    reader.SetJsonValue(data);
+    auto* settings = Settings::Instance();
+    const int original = settings->MAX_IMAGE_DIMENSION;
+    const auto raster_width = [&](int limit) {
+        settings->MAX_IMAGE_DIMENSION = limit;
+        Clip clip(&reader);
+        clip.scale = SCALE_NONE;
+        clip.scale_x = Keyframe(50.0);
+        clip.scale_y = Keyframe(50.0);
+        Timeline timeline(1280, 720, Fraction(30, 1), 44100, 2, LAYOUT_STEREO);
+        timeline.AddClip(&clip);
+        timeline.SetMaxSize(1280, 720);
+        timeline.Open();
+        const int width = reader.GetFrame(1)->GetWidth();
+        timeline.Close();
+        return width;
+    };
+    // The longest side of the raster follows the shared limit, not a fixed 8192
+    CHECK(raster_width(640) == 640);
+    CHECK(raster_width(1280) == 1280);
+    settings->MAX_IMAGE_DIMENSION = original;
     reader.Close();
 }

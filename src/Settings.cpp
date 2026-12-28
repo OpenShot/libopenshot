@@ -11,6 +11,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <omp.h>
 #include "Settings.h"
@@ -28,6 +29,51 @@ int Settings::EffectiveOMPThreads() const
 int Settings::MaxAllowedThreads() const
 {
 	return std::max(2, std::max(2, omp_get_num_procs()) * 3);
+}
+
+int Settings::EffectiveMaxImageDimension() const
+{
+	// QImage cannot exceed 32767 pixels on a side. A zero or negative value
+	// falls back to the smallest limit rather than disabling it.
+	return std::clamp(MAX_IMAGE_DIMENSION, 256, 32767);
+}
+
+void Settings::BoundImageSize(int& width, int& height) const
+{
+	if (width <= 0 || height <= 0)
+		return;
+
+	// Limit each side on its own. Readers fit the source inside this box, so
+	// a square image in a tall box still gets the full limit.
+	const int limit = EffectiveMaxImageDimension();
+	width = std::min(width, limit);
+	height = std::min(height, limit);
+
+	// Qt and FFmpeg refuse RGBA images of 2 GB or more. This only matters if
+	// the limit has been raised past its default.
+	const double max_pixels = 500.0 * 1000.0 * 1000.0;
+	const double pixels = double(width) * double(height);
+	if (pixels > max_pixels) {
+		const double factor = std::sqrt(max_pixels / pixels);
+		width = std::max(1, int(width * factor));
+		height = std::max(1, int(height * factor));
+	}
+}
+
+void Settings::BoundFrameSize(int& width, int& height) const
+{
+	if (width <= 0 || height <= 0)
+		return;
+
+	// Scale both sides together, so the frame keeps its aspect ratio
+	const int limit = EffectiveMaxImageDimension();
+	const int longest = std::max(width, height);
+	if (longest > limit) {
+		const double factor = double(limit) / double(longest);
+		width = std::max(1, int(width * factor));
+		height = std::max(1, int(height * factor));
+	}
+	BoundImageSize(width, height);
 }
 
 void Settings::ApplyOpenMPSettings()

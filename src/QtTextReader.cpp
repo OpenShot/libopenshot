@@ -13,6 +13,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "QtTextReader.h"
+#include "Settings.h"
 #include "CacheBase.h"
 #include "Clip.h"
 #include "Timeline.h"
@@ -87,7 +88,8 @@ double QtTextReader::RasterScale(double& detail) {
     const double clip_scale = std::max({1.0, double(parent->scale_x.GetMaxPoint().co.Y),
                                         double(parent->scale_y.GetMaxPoint().co.Y)});
     // Bound the raster (a 16x scale of a full-frame box would need gigabytes)
-    const double max_scale = std::max(1.0, 8192.0 / std::max(width, height));
+    const double max_scale = std::max(1.0,
+        double(Settings::Instance()->EffectiveMaxImageDimension()) / std::max(width, height));
     if (parent->scale == SCALE_NONE) {
         const double preview = timeline->preview_width / double(timeline->info.width);
         detail = std::max(1.0, std::min(clip_scale, max_scale / preview));
