@@ -18,6 +18,7 @@
 #include <QDir>
 #include <QImage>
 
+#include "Clip.h"
 #include "Frame.h"
 #include "effects/Mask.h"
 #include "QtImageReader.h"
@@ -245,4 +246,60 @@ TEST_CASE("Mask ProcessFrame brightness 1.0 ignores gray mask and still clears",
 	auto out = mask.ProcessFrame(frame, 1);
 	CHECK(out->GetImage()->pixelColor(0, 0).alpha() == 0);
 	CHECK(out->GetImage()->pixelColor(1, 0).alpha() == 0);
+}
+
+TEST_CASE("Mask skips oversized generated masks without writing past the frame", "[effect][mask_effect]") {
+	struct OversizedSource : Mask {
+		std::shared_ptr<QImage> TrackedObjectMask(std::shared_ptr<QImage>, int64_t) const override {
+			auto image = std::make_shared<QImage>(128, 129, QImage::Format_RGBA8888_Premultiplied);
+			image->fill(Qt::white);
+			return image;
+		}
+	};
+
+	Clip clip;
+	OversizedSource source;
+	source.Id("oversized");
+	Mask mask;
+	mask.MaskSourceId(source.Id());
+	clip.AddEffect(&source);
+	clip.AddEffect(&mask);
+
+	// The overrun lives in the CPU pixel loop, so keep this frame off the GPU path.
+	struct CpuBackend {
+		const QByteArray previous = qgetenv("OPENSHOT_RENDER_BACKEND");
+		const bool was_set = qEnvironmentVariableIsSet("OPENSHOT_RENDER_BACKEND");
+		CpuBackend() { qputenv("OPENSHOT_RENDER_BACKEND", "cpu"); }
+		~CpuBackend() {
+			if (was_set) qputenv("OPENSHOT_RENDER_BACKEND", previous);
+			else qunsetenv("OPENSHOT_RENDER_BACKEND");
+		}
+	} cpu_backend;
+
+	// Back the 128-row frame with an extra guard row to detect overruns safely.
+	std::vector<unsigned char> storage(128 * 129 * 4, 255);
+	auto frame = std::make_shared<Frame>();
+	frame->AddImage(std::make_shared<QImage>(storage.data(), 128, 128, QImage::Format_RGBA8888_Premultiplied));
+	mask.GetFrame(frame, 1);
+	CHECK(storage.back() == 255);
+	CHECK(storage.front() == 255);
+}
+
+TEST_CASE("Concurrent still mask requests keep each requested size", "[effect][mask_effect]") {
+	struct ReaderMask : Mask {
+		using EffectBase::ResolveReaderMaskImage;
+	};
+	const auto path = create_mask_png({0, 255});
+	ReaderMask mask;
+	mask.MaskReader(new QtImageReader(path));
+	int failures = 0;
+	#pragma omp parallel for num_threads(4) reduction(+:failures)
+	for (int i = 0; i < 4096; ++i) {
+		const QSize size(64 + i % 3, 72 + i % 5);
+		auto image = mask.ResolveReaderMaskImage(size.width(), size.height(), 1);
+		if (!image || image->size() != size)
+			++failures;
+	}
+	CHECK(failures == 0);
+	std::remove(path.c_str());
 }

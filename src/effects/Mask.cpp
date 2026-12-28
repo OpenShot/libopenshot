@@ -20,8 +20,8 @@
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "VulkanCompositor.h"
 #include "VulkanFrameImage.h"
-#include "Logger.h"
 #endif
+#include "Logger.h"
 
 using namespace openshot;
 
@@ -96,10 +96,22 @@ std::shared_ptr<openshot::Frame> Mask::GetFrame(std::shared_ptr<openshot::Frame>
 	if (!original_mask || original_mask->isNull())
 		return frame;
 
-	// Grab raw pointers and dimensions one time
-	unsigned char* pixels      = reinterpret_cast<unsigned char*>(frame_image->bits());
-	unsigned char* mask_pixels = reinterpret_cast<unsigned char*>(original_mask->bits());
-	const int num_pixels        = original_mask->width() * original_mask->height();
+	// The pixel loops below walk both buffers with one index, so the mask must
+	// match the frame exactly. Skip a mismatched mask rather than read or write
+	// past either buffer.
+	if (original_mask->size() != frame_image->size() ||
+		original_mask->depth() != 32 || frame_image->depth() != 32) {
+		Logger::Instance()->Log("Mask::GetFrame skipped a mask that does not match the frame: mask " +
+			std::to_string(original_mask->width()) + "x" + std::to_string(original_mask->height()) +
+			", frame " + std::to_string(frame_image->width()) + "x" + std::to_string(frame_image->height()));
+		return frame;
+	}
+
+	// Grab raw pointers and dimensions one time. The mask may be a cached image
+	// shared with other threads, so it is only ever read.
+	unsigned char* pixels            = reinterpret_cast<unsigned char*>(frame_image->bits());
+	const unsigned char* mask_pixels = original_mask->constBits();
+	const int num_pixels             = frame_image->width() * frame_image->height();
 
 	// Evaluate brightness and contrast keyframes just once
 	double contrast_value   = contrast.GetValue(frame_number);

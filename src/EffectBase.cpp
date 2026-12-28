@@ -340,24 +340,25 @@ void EffectBase::MaskReader(ReaderBase* new_reader) {
 	if (mask_reader == new_reader)
 		return;
 
-	if (mask_reader) {
-		mask_reader->Close();
-		delete mask_reader;
-	}
+	// Swap under the reader lock, so a frame request never sees a stale cache.
+	#pragma omp critical (open_effect_mask_reader)
+	{
+		if (mask_reader) {
+			mask_reader->Close();
+			delete mask_reader;
+		}
 
-	mask_reader = new_reader;
-	cached_single_mask_image.reset();
-	cached_single_mask_width = 0;
-	cached_single_mask_height = 0;
+		mask_reader = new_reader;
+		cached_single_mask_image.reset();
+	}
 	if (mask_reader)
 		mask_reader->ParentClip(clip);
 }
 
 void EffectBase::MaskSourceId(const std::string& new_mask_source_id) {
 	mask_source_id = new_mask_source_id;
+	#pragma omp critical (open_effect_mask_reader)
 	cached_single_mask_image.reset();
-	cached_single_mask_width = 0;
-	cached_single_mask_height = 0;
 }
 
 EffectBase* EffectBase::ResolveMaskSourceEffect() {
@@ -581,10 +582,12 @@ std::shared_ptr<QImage> EffectBase::ResolveReaderMaskImage(int width,int height,
 			if (!mask_reader->IsOpen())
 				mask_reader->Open();
 
+			// The cached image carries its own size, so a request can
+			// never be handed a mask scaled for another size.
 			if (mask_reader->info.has_single_image &&
 				cached_single_mask_image &&
-				cached_single_mask_width == width &&
-				cached_single_mask_height == height) {
+				cached_single_mask_image->width() == width &&
+				cached_single_mask_image->height() == height) {
 				source_mask = cached_single_mask_image;
 				used_cached_scaled = true;
 			}
@@ -611,10 +614,12 @@ std::shared_ptr<QImage> EffectBase::ResolveReaderMaskImage(int width,int height,
 		source_mask->scaled(
 			width, height,
 			Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-	if (mask_reader->info.has_single_image) {
-		cached_single_mask_image = scaled_mask;
-		cached_single_mask_width = width;
-		cached_single_mask_height = height;
+	// Publish under the same lock that guards cache reads. Other threads may
+	// be requesting this mask at a different size (preview vs. thumbnails).
+	#pragma omp critical (open_effect_mask_reader)
+	{
+		if (mask_reader && mask_reader->info.has_single_image)
+			cached_single_mask_image = scaled_mask;
 	}
 	return scaled_mask;
 }

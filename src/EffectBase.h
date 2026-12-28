@@ -61,9 +61,7 @@ namespace openshot
 		int order; ///< The order to evaluate this effect. Effects are processed in this order (when more than one overlap).
 		ReaderBase* mask_reader = nullptr; ///< Optional common reader-based mask source.
 		std::string mask_source_id; ///< Optional effect ID that provides a generated mask source.
-		std::shared_ptr<QImage> cached_single_mask_image; ///< Cached scaled mask for still-image mask sources.
-		int cached_single_mask_width = 0; ///< Cached mask width.
-		int cached_single_mask_height = 0; ///< Cached mask height.
+		std::shared_ptr<QImage> cached_single_mask_image; ///< Cached scaled mask for still-image mask sources (guarded by the mask reader lock).
 
 		/// Build or refresh a mask image that matches target_image dimensions.
 		std::shared_ptr<QImage> GetMaskImage(std::shared_ptr<QImage> target_image, int64_t frame_number);
