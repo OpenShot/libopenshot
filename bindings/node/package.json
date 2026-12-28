@@ -1,0 +1,22 @@
+{
+  "name": "openshot",
+  "version": "0.0.0",
+  "description": "Node.js / TypeScript bindings for libopenshot (generated with SWIG Node-API)",
+  "license": "LGPL-3.0-or-later",
+  "type": "commonjs",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "files": [
+    "dist/src/",
+    "openshot.node",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "node-addon-api": "^8.0.0",
+    "typescript": "^5.6.0"
+  }
+}
