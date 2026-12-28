@@ -474,6 +474,17 @@ void FFmpegReader::Open() {
 		if (videoStream == -1 && audioStream == -1)
 			throw NoStreamsFound("No video or audio streams found in this file.", path);
 
+		// A video stream with no duration is either a still image or a raw video
+		// stream with no container. Count its packets (once) to tell which.
+		if (videoStream != -1)
+			ScanRawVideoStream();
+		raw_video.next_packet = -raw_video.skipped_packets;
+		raw_video.next_frame = 0;
+		raw_video.drop_before = 0;
+		raw_video.skip_frame = false;
+		raw_video.shown_keyframe = -1;
+		raw_video.leading_keyframe = -1;
+
 		// Is there a video stream?
 		if (videoStream != -1) {
 			// Set the stream index
@@ -1330,6 +1341,15 @@ void FFmpegReader::UpdateVideoInfo() {
 			source_width = AV_GET_CODEC_ATTRIBUTES(pStream, pCodecCtx)->width;
 			UpdateOrientedVideoInfo();
 		}
+		// Readers saved before streams with no duration were read as video
+		// describe them as a one hour still image. Replace that with the real length.
+		if (info.has_single_image && RawVideoDurationSeconds() > 0.0) {
+			info.has_single_image = false;
+			if (raw_video.no_timestamps && raw_video.fps.num > 0 && raw_video.fps.den > 0)
+				info.fps = raw_video.fps;
+			video_stream_duration_seconds = RawVideoDurationSeconds();
+			ApplyDurationStrategy();
+		}
 		return;
 	}
 
@@ -1353,6 +1373,12 @@ void FFmpegReader::UpdateVideoInfo() {
 	if (!check_fps) {
 		info.fps.num = framerate.num;
 		info.fps.den = framerate.den;
+
+		// A raw video stream has no timestamps to measure a frame rate from, so the
+		// guess above can be slightly off (1000000000/50000001 for a 20 fps stream).
+		// Its packet durations give the rate the stream itself declares.
+		if (raw_video.no_timestamps && raw_video.fps.num > 0 && raw_video.fps.den > 0)
+			info.fps = raw_video.fps;
 	}
 
 	Logger::Instance()->AppendDebugMethod("FFmpegReader::UpdateVideoInfo", "info.fps.num", info.fps.num, "info.fps.den", info.fps.den);
@@ -1429,8 +1455,12 @@ void FFmpegReader::UpdateVideoInfo() {
 		record_duration(inferred_duration_seconds, static_cast<double>(info.file_size) / info.video_bit_rate);
 	}
 
+	if (RawVideoDurationSeconds() > 0.0) {
+		// The stream declares no duration, but its packets were scanned when the file was opened
+		record_duration(video_stream_duration_seconds, RawVideoDurationSeconds());
+	}
 	// Certain "image" formats do not have a valid duration
-	if (video_stream_duration_seconds <= 0.0 && format_duration_seconds <= 0.0 &&
+	else if (video_stream_duration_seconds <= 0.0 && format_duration_seconds <= 0.0 &&
 			pStream->duration == AV_NOPTS_VALUE && pFormatCtx->duration == AV_NOPTS_VALUE) {
 		// Force an "image" duration
 		record_duration(video_stream_duration_seconds, 60 * 60 * 1);  // 1 hour duration
@@ -1444,6 +1474,10 @@ void FFmpegReader::UpdateVideoInfo() {
 	}
 
 	ApplyDurationStrategy();
+
+	// A raw video stream does not declare a bit rate, so use its average
+	if (raw_video.found && info.video_bit_rate <= 0 && info.file_size > 0 && info.duration > 0.0f)
+		info.video_bit_rate = info.file_size / info.duration;
 
 	// Normalize FFmpeg-decoded still images (e.g. JPG/JPEG) to match image-reader behavior.
 	// This keeps timing/flags consistent regardless of which reader path was used.
@@ -1859,6 +1893,13 @@ int FFmpegReader::GetNextPacket() {
 		// Keep track of packet stats
 		if (packet->stream_index == videoStream) {
 			packet_status.video_read++;
+			if (raw_video.no_timestamps) {
+				// The stream has no timestamps, so mark each packet with its position.
+				// The decoder hands this back on the frame decoded from the packet.
+				packet->pts = RawVideoIndexToPTS(raw_video.next_packet);
+				packet->dts = packet->pts;
+			}
+			raw_video.next_packet++;
 		} else if (packet->stream_index == audioStream) {
 			packet_status.audio_read++;
 		}
@@ -2177,7 +2218,10 @@ bool FFmpegReader::GetAVFrame() {
 			// Sending packets to the decoder (i.e. packet->pts) is async,
 			// and retrieving packets from the decoder (frame->pts) is async. In most decoders
 			// sending and retrieving are separated by multiple calls to this method.
-			if (decoded_frame->pts != AV_NOPTS_VALUE) {
+			if (raw_video.no_timestamps) {
+				// No timestamps in the stream: frames are numbered in the order they are shown
+				raw_video.skip_frame = !NumberRawVideoFrame(decoded_frame->pts);
+			} else if (decoded_frame->pts != AV_NOPTS_VALUE) {
 				// This is the current decoded frame (and should be the pts used) for
 				// processing this data
 				video_pts = decoded_frame->pts;
@@ -2348,6 +2392,13 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 		if (pFrame) {
 			RemoveAVFrame(pFrame);
 		}
+		return;
+	}
+
+	if (raw_video.skip_frame) {
+		// Decoded from a packet before the first keyframe, or before the keyframe a seek was aiming for
+		raw_video.skip_frame = false;
+		RemoveAVFrame(pFrame);
 		return;
 	}
 
@@ -2971,7 +3022,12 @@ void FFmpegReader::Seek(int64_t requested_frame) {
 		// Seek video stream (if any), except album arts
 		if (!seek_worked && info.has_video && !HasAlbumArt()) {
 			seek_target = ConvertFrameToVideoPTS(requested_frame - buffer_amount);
-			if (av_seek_frame(pFormatCtx, info.video_stream_index, seek_target, AVSEEK_FLAG_BACKWARD) < 0) {
+			// A stream without timestamps has nothing for FFmpeg to seek by,
+			// so jump to a keyframe found by the packet scan instead
+			const bool video_seek_worked = raw_video.no_timestamps
+				? SeekRawVideoStream(requested_frame - buffer_amount)
+				: av_seek_frame(pFormatCtx, info.video_stream_index, seek_target, AVSEEK_FLAG_BACKWARD) >= 0;
+			if (!video_seek_worked) {
 				Logger::Instance()->Log(std::string(pFormatCtx->AV_FILENAME) + ": error while seeking video stream");
 			} else {
 				// VIDEO SEEK
@@ -3048,6 +3104,227 @@ void FFmpegReader::Seek(int64_t requested_frame) {
 	}
 }
 
+// Count the packets of a video stream that has no duration, and note its keyframes
+void FFmpegReader::ScanRawVideoStream() {
+	if (raw_video.scanned)
+		return;
+	raw_video.scanned = true;
+
+	// Only a stream with no duration at all needs this. Image files are left
+	// alone: they can hold a second picture (a preview or gain map) that is
+	// not a second frame.
+	const AVStream *stream = pFormatCtx->streams[videoStream];
+	const char *format_name = (pFormatCtx->iformat && pFormatCtx->iformat->name) ? pFormatCtx->iformat->name : "";
+	if (stream->duration != AV_NOPTS_VALUE || pFormatCtx->duration != AV_NOPTS_VALUE ||
+			(stream->disposition & AV_DISPOSITION_ATTACHED_PIC) ||
+			strstr(format_name, "image2") || strstr(format_name, "_pipe") ||
+			!pFormatCtx->pb || !(pFormatCtx->pb->seekable & AVIO_SEEKABLE_NORMAL))
+		return;
+
+	// Read through a second context, so the reader's own position is not disturbed.
+	// Packets are only parsed here, never decoded.
+	AVFormatContext *scan_ctx = NULL;
+	if (avformat_open_input(&scan_ctx, path.c_str(), NULL, NULL) != 0)
+		return;
+	AVPacket *scan_packet = av_packet_alloc();
+	if (!scan_packet) {
+		avformat_close_input(&scan_ctx);
+		return;
+	}
+
+	int64_t total_packets = 0;
+	int64_t total_duration = 0;
+	bool has_timestamps = false;
+	int64_t first_timestamp = AV_NOPTS_VALUE;
+	int64_t end_timestamp = AV_NOPTS_VALUE;
+	std::vector<std::pair<int64_t, int64_t>> keyframes;
+	while (av_read_frame(scan_ctx, scan_packet) >= 0) {
+		if (scan_packet->stream_index == videoStream) {
+			const int64_t timestamp = (scan_packet->pts != AV_NOPTS_VALUE) ? scan_packet->pts : scan_packet->dts;
+			if (timestamp != AV_NOPTS_VALUE) {
+				has_timestamps = true;
+				const int64_t end = timestamp + std::max(scan_packet->duration, int64_t(0));
+				if (first_timestamp == AV_NOPTS_VALUE || timestamp < first_timestamp)
+					first_timestamp = timestamp;
+				if (end_timestamp == AV_NOPTS_VALUE || end > end_timestamp)
+					end_timestamp = end;
+			}
+			if ((scan_packet->flags & AV_PKT_FLAG_KEY) && scan_packet->pos >= 0) {
+				// Packets before the first keyframe cannot be decoded (a stream cut
+				// mid-way), so frames are counted from the first keyframe
+				if (keyframes.empty()) {
+					raw_video.skipped_packets = total_packets;
+					total_duration = 0;
+				}
+				keyframes.emplace_back(total_packets - raw_video.skipped_packets, scan_packet->pos);
+			}
+			if (scan_packet->duration > 0)
+				total_duration += scan_packet->duration;
+			total_packets++;
+		}
+		av_packet_unref(scan_packet);
+	}
+	av_packet_free(&scan_packet);
+	raw_video.packet_count = total_packets - raw_video.skipped_packets;
+
+	const AVRational time_base = (videoStream < static_cast<int>(scan_ctx->nb_streams))
+		? scan_ctx->streams[videoStream]->time_base : AVRational{0, 1};
+	const bool valid_time_base = time_base.num > 0 && time_base.den > 0;
+
+	// Formats with no container have no timestamps to go by. FFmpeg makes up
+	// some for a few of them (raw MPEG-2 and MPEG-4), in the order the packets
+	// are stored, which is not the order the frames are shown.
+	const bool format_has_no_timestamps = scan_ctx->iformat && (scan_ctx->iformat->flags & AVFMT_NOTIMESTAMPS);
+
+	// A single packet is a still image, which keeps its usual handling
+	if (raw_video.packet_count > 1 && (format_has_no_timestamps || !has_timestamps)) {
+		raw_video.found = true;
+		raw_video.no_timestamps = true;
+		raw_video.keyframes = std::move(keyframes);
+
+		// Frame rate from the average packet duration (60000 at 1/1200000 is 20 fps)
+		if (total_duration > 0 && valid_time_base) {
+			int num = 0;
+			int den = 0;
+			av_reduce(&num, &den, raw_video.packet_count * time_base.den,
+					  total_duration * time_base.num, 1 << 24);
+			if (num > 0 && den > 0 && num <= 240 * static_cast<int64_t>(den))
+				raw_video.fps = Fraction(num, den);
+		}
+	} else if (raw_video.packet_count > 1 && valid_time_base && end_timestamp > first_timestamp) {
+		// A container that did not record a duration (WebM written to a pipe, for
+		// example). Its timestamps are real, so only the length is taken from the scan.
+		raw_video.found = true;
+		raw_video.timestamp_seconds = (end_timestamp - first_timestamp) * av_q2d(time_base);
+	}
+	if (!raw_video.no_timestamps) {
+		// Only streams numbered by packet order skip the packets before the first keyframe
+		raw_video.packet_count = total_packets;
+		raw_video.skipped_packets = 0;
+	}
+	avformat_close_input(&scan_ctx);
+
+	Logger::Instance()->AppendDebugMethod("FFmpegReader::ScanRawVideoStream",
+										  "found", raw_video.found,
+										  "no_timestamps", raw_video.no_timestamps,
+										  "packet_count", raw_video.packet_count,
+										  "skipped_packets", raw_video.skipped_packets,
+										  "keyframes", raw_video.keyframes.size(),
+										  "timestamp_seconds", raw_video.timestamp_seconds);
+}
+
+// Length in seconds of a scanned stream with no duration (0 when it is not one)
+double FFmpegReader::RawVideoDurationSeconds() const {
+	if (!raw_video.found)
+		return 0.0;
+	if (!raw_video.no_timestamps)
+		return raw_video.timestamp_seconds;
+	// One frame per packet
+	if (info.fps.num > 0 && info.fps.den > 0)
+		return raw_video.packet_count / info.fps.ToDouble();
+	return 0.0;
+}
+
+// True when the codec shows frames in a different order than it stores them
+bool FFmpegReader::RawVideoReordersFrames() const {
+	return (pStream && pStream->codecpar->video_delay > 0) ||
+		   (pCodecCtx && pCodecCtx->has_b_frames > 0);
+}
+
+// Timestamp given to frame or packet number `index` (0-based) of a raw video stream
+int64_t FFmpegReader::RawVideoIndexToPTS(int64_t index) const {
+	if (info.fps.num <= 0 || info.fps.den <= 0 || info.video_timebase.num <= 0 || info.video_timebase.den <= 0)
+		return index;
+	return av_rescale_q(index, AVRational{info.fps.den, info.fps.num},
+						AVRational{info.video_timebase.num, info.video_timebase.den});
+}
+
+// Seek a raw video stream to the keyframe at or before a frame
+bool FFmpegReader::SeekRawVideoStream(int64_t target_frame) {
+	// Last keyframe at or before the target (frame numbers start at 1, packets at 0).
+	// Frame N is never shown before the last keyframe packet at or before N, so
+	// decoding from that keyframe reaches it.
+	const int64_t target_index = std::max(target_frame, int64_t(1)) - 1;
+	auto keyframe = std::upper_bound(
+		raw_video.keyframes.begin(), raw_video.keyframes.end(), target_index,
+		[](int64_t index, const std::pair<int64_t, int64_t> &entry) { return index < entry.first; });
+	if (keyframe == raw_video.keyframes.begin())
+		return false;
+	--keyframe;
+
+	// When the codec reorders frames (B-frames), some frames are decoded after a
+	// keyframe but shown before it, and a decoder that starts on that keyframe may
+	// drop them. Then the keyframe's own frame number is not known. Starting one
+	// keyframe earlier decodes them all, and they can be counted.
+	auto start = keyframe;
+	if (RawVideoReordersFrames() && keyframe != raw_video.keyframes.begin())
+		--start;
+
+	if (av_seek_frame(pFormatCtx, videoStream, start->second, AVSEEK_FLAG_BYTE) < 0)
+		return false;
+
+	raw_video.next_packet = start->first;
+	raw_video.next_frame = keyframe->first;
+	raw_video.drop_before = keyframe->first;
+	raw_video.skip_frame = false;
+	raw_video.shown_keyframe = -1;
+	raw_video.leading_keyframe = -1;
+	return true;
+}
+
+// Set video_pts for a frame decoded from a raw video stream without timestamps
+bool FFmpegReader::NumberRawVideoFrame(int64_t decoded_pts) {
+	// Frames leave the decoder in the order they are shown, so counting them
+	// is the fallback when nothing better is known
+	int64_t frame_index = raw_video.next_frame;
+
+	if (decoded_pts != AV_NOPTS_VALUE) {
+		// The packet this frame was decoded from (see GetNextPacket)
+		int64_t packet_index = decoded_pts;
+		if (info.fps.num > 0 && info.fps.den > 0 && info.video_timebase.num > 0 && info.video_timebase.den > 0)
+			packet_index = av_rescale_q(decoded_pts,
+				AVRational{info.video_timebase.num, info.video_timebase.den},
+				AVRational{info.fps.den, info.fps.num});
+
+		// Before the first keyframe, or before the keyframe a seek was aiming for
+		if (packet_index < raw_video.drop_before)
+			return false;
+
+		// Last keyframe at or before this packet
+		auto keyframe = std::upper_bound(
+			raw_video.keyframes.begin(), raw_video.keyframes.end(), packet_index,
+			[](int64_t index, const std::pair<int64_t, int64_t> &entry) { return index < entry.first; });
+		const int64_t keyframe_index = (keyframe == raw_video.keyframes.begin()) ? -1 : (keyframe - 1)->first;
+
+		if (!RawVideoReordersFrames()) {
+			// Packets are stored in the order they are shown. Using the packet's own
+			// position keeps the numbers right when a packet fails to decode.
+			frame_index = packet_index;
+		} else if (keyframe_index >= 0 && packet_index == keyframe_index) {
+			// A keyframe. Every packet before it is shown before it, and so are
+			// the frames counted below, which gives its exact number. This also
+			// puts the count right again after a packet that failed to decode.
+			frame_index = keyframe_index;
+			if (raw_video.leading_keyframe == keyframe_index)
+				frame_index += raw_video.leading_count;
+			raw_video.shown_keyframe = keyframe_index;
+		} else if (keyframe_index > raw_video.shown_keyframe) {
+			// Decoded after a keyframe that has not been shown yet, so this frame
+			// is shown before it. These start at the keyframe's packet index.
+			if (raw_video.leading_keyframe != keyframe_index) {
+				raw_video.leading_keyframe = keyframe_index;
+				raw_video.leading_count = 0;
+			}
+			frame_index = keyframe_index + raw_video.leading_count;
+			raw_video.leading_count++;
+		}
+	}
+
+	raw_video.next_frame = frame_index + 1;
+	video_pts = RawVideoIndexToPTS(frame_index);
+	return true;
+}
+
 // Get the PTS for the current video packet
 int64_t FFmpegReader::GetPacketPTS() {
 	if (packet) {
@@ -3070,6 +3347,10 @@ void FFmpegReader::UpdatePTSOffset() {
 		return;
 	}
 	pts_offset_seconds = 0.0;
+	if (raw_video.no_timestamps) {
+		// Frames are numbered by packet order, starting from zero at the first keyframe
+		return;
+	}
 	double video_pts_offset_seconds = 0.0;
 	double audio_pts_offset_seconds = 0.0;
 
