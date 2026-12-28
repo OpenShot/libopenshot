@@ -162,7 +162,7 @@ jobs:
           # Stage all installs (including absolute Python paths) under our workspace/install
           DESTDIR="${GITHUB_WORKSPACE}/install" cmake --build build --target install -- VERBOSE=1
 
-      - uses: codecov/codecov-action@v7.1.1
+      - uses: codecov/codecov-action@v7.2.0
         if: ${{ steps.coverage.outputs.value }}
         with:
           files: build/coverage.info
