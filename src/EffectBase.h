@@ -62,6 +62,7 @@ namespace openshot
 		ReaderBase* mask_reader = nullptr; ///< Optional common reader-based mask source.
 		std::string mask_source_id; ///< Optional effect ID that provides a generated mask source.
 		std::shared_ptr<QImage> cached_single_mask_image; ///< Cached scaled mask for still-image mask sources (guarded by the mask reader lock).
+		uint64_t mask_source_version = 0; ///< Changes whenever the mask source changes (guarded by the mask reader lock).
 
 		/// Build or refresh a mask image that matches target_image dimensions.
 		std::shared_ptr<QImage> GetMaskImage(std::shared_ptr<QImage> target_image, int64_t frame_number);

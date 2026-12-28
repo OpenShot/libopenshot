@@ -24,6 +24,7 @@
 
 #include "FrameMapper.h"
 #include "Timeline.h"
+#include "Settings.h"
 #include "Clip.h"
 #include "CacheMemory.h"
 #include "DummyReader.h"
@@ -78,6 +79,35 @@ TEST_CASE("Preview sizes stay aligned after aspect fitting", "[libopenshot][time
 		CHECK(timeline.info.width == native.width());
 		CHECK(timeline.info.height == native.height());
 	}
+}
+
+TEST_CASE("Oversized projects build frames within the image size limit", "[libopenshot][timeline][preview-size]")
+{
+	Settings *s = Settings::Instance();
+	const int original = s->MAX_IMAGE_DIMENSION;
+	s->MAX_IMAGE_DIMENSION = 400;
+
+	// The project keeps its own size, but frames shrink to fit and keep their shape
+	Timeline timeline(800, 400, Fraction(30, 1), 44100, 2, LAYOUT_STEREO);
+	CHECK(timeline.info.width == 800);
+	CHECK(timeline.info.height == 400);
+	CHECK(QSize(timeline.preview_width, timeline.preview_height) == QSize(400, 200));
+
+	// A larger preview request cannot go past the limit either
+	timeline.SetMaxSize(800, 400);
+	CHECK(QSize(timeline.preview_width, timeline.preview_height) == QSize(400, 200));
+
+	timeline.Open();
+	auto frame = timeline.GetFrame(1);
+	CHECK(frame->GetImage()->size() == QSize(400, 200));
+	timeline.Close();
+
+	// A size change applied later is bounded the same way
+	timeline.ApplyJsonDiff(R"([{"type":"update","key":["width"],"value":1600},{"type":"update","key":["height"],"value":400}])");
+	CHECK(timeline.info.width == 1600);
+	CHECK(QSize(timeline.preview_width, timeline.preview_height) == QSize(400, 100));
+
+	s->MAX_IMAGE_DIMENSION = original;
 }
 
 TEST_CASE("Native tiny timelines remain exact", "[libopenshot][timeline][preview-size]")

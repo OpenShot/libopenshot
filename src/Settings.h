@@ -139,6 +139,9 @@ namespace openshot {
 		/// Shrink a requested image size to respect MAX_IMAGE_DIMENSION
 		void BoundImageSize(int& width, int& height) const;
 
+		/// Shrink a frame size to respect MAX_IMAGE_DIMENSION, keeping its shape
+		void BoundFrameSize(int& width, int& height) const;
+
 		/// Return the effective OpenMP worker budget used by libopenshot heuristics
 		int EffectiveOMPThreads() const;
 

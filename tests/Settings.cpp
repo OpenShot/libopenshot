@@ -118,6 +118,16 @@ TEST_CASE( "Image size limit bounds requested source sizes", "[libopenshot][sett
 	CHECK(width == 1920);
 	CHECK(height == 1080);
 
+	// Frames shrink on both sides together, so they keep their shape
+	width = 40000; height = 20000;
+	s->BoundFrameSize(width, height);
+	CHECK(width == 16000);
+	CHECK(height == 8000);
+	width = 15360; height = 8640;
+	s->BoundFrameSize(width, height);
+	CHECK(width == 15360);
+	CHECK(height == 8640);
+
 	// Zero or negative never means unlimited
 	s->MAX_IMAGE_DIMENSION = 0;
 	CHECK(s->EffectiveMaxImageDimension() == 256);

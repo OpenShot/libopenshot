@@ -36,6 +36,18 @@
 
 using namespace openshot;
 
+// Keep the frames a timeline builds within the image size limit, even when a
+// project's own size is larger. The project size itself is left as it is.
+static void BoundPreviewSize(int project_width, int project_height, int& preview_width, int& preview_height) {
+	int max_width = project_width;
+	int max_height = project_height;
+	Settings::Instance()->BoundFrameSize(max_width, max_height);
+	if (preview_width > max_width || preview_height > max_height) {
+		preview_width = max_width;
+		preview_height = max_height;
+	}
+}
+
 // Default Constructor for the timeline (which sets the canvas width and height)
 Timeline::Timeline(int width, int height, Fraction fps, int sample_rate, int channels, ChannelLayout channel_layout) :
 		is_open(false), auto_map_clips(true), managed_cache(true), path(""), max_time(0.0), cache_epoch(0)
@@ -58,6 +70,7 @@ Timeline::Timeline(int width, int height, Fraction fps, int sample_rate, int cha
 	info.height = height;
 	preview_width = info.width;
 	preview_height = info.height;
+	BoundPreviewSize(info.width, info.height, preview_width, preview_height);
 	info.fps = fps;
 	info.sample_rate = sample_rate;
 	info.channels = channels;
@@ -1485,6 +1498,7 @@ void Timeline::SetJsonValue(const Json::Value root) {
 	// Update preview settings
 	preview_width = info.width;
 	preview_height = info.height;
+	BoundPreviewSize(info.width, info.height, preview_width, preview_height);
 
 	// Resort (and recalculate min/max duration)
 	sort_clips();
@@ -1934,11 +1948,13 @@ void Timeline::apply_json_to_timeline(Json::Value change) {
 			// Set width
 			info.width = change["value"].asInt();
 			preview_width = info.width;
+			BoundPreviewSize(info.width, info.height, preview_width, preview_height);
 		}
 		else if (root_key == "height") {
 			// Set height
 			info.height = change["value"].asInt();
 			preview_height = info.height;
+			BoundPreviewSize(info.width, info.height, preview_width, preview_height);
 		}
 		else if (root_key == "fps" && sub_key == "" && change["value"].isObject()) {
 			// Set fps fraction
@@ -2094,6 +2110,7 @@ void Timeline::SetMaxSize(int width, int height) {
 	// Update preview settings
 	preview_width = display_ratio_size.width();
 	preview_height = display_ratio_size.height();
+	BoundPreviewSize(info.width, info.height, preview_width, preview_height);
 }
 
 // Resolve equal-power audio gains from transition placement relative to the clip edges.

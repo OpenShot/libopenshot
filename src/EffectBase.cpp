@@ -337,28 +337,32 @@ ReaderBase* EffectBase::CreateReaderFromJson(const Json::Value& reader_json) con
 }
 
 void EffectBase::MaskReader(ReaderBase* new_reader) {
-	if (mask_reader == new_reader)
-		return;
-
-	// Swap under the reader lock, so a frame request never sees a stale cache.
+	// Swap under the reader lock, so a frame request never sees a deleted
+	// reader or a stale cache.
 	#pragma omp critical (open_effect_mask_reader)
 	{
-		if (mask_reader) {
-			mask_reader->Close();
-			delete mask_reader;
-		}
+		if (mask_reader != new_reader) {
+			if (mask_reader) {
+				mask_reader->Close();
+				delete mask_reader;
+			}
 
-		mask_reader = new_reader;
-		cached_single_mask_image.reset();
+			mask_reader = new_reader;
+			cached_single_mask_image.reset();
+			mask_source_version++;
+			if (mask_reader)
+				mask_reader->ParentClip(clip);
+		}
 	}
-	if (mask_reader)
-		mask_reader->ParentClip(clip);
 }
 
 void EffectBase::MaskSourceId(const std::string& new_mask_source_id) {
 	mask_source_id = new_mask_source_id;
 	#pragma omp critical (open_effect_mask_reader)
-	cached_single_mask_image.reset();
+	{
+		cached_single_mask_image.reset();
+		mask_source_version++;
+	}
 }
 
 EffectBase* EffectBase::ResolveMaskSourceEffect() {
@@ -571,20 +575,23 @@ std::shared_ptr<QImage> EffectBase::GetMaskImage(std::shared_ptr<QImage> target_
 
 std::shared_ptr<QImage> EffectBase::ResolveReaderMaskImage(int width,int height,int64_t frame_number) {
 
-	if (!mask_reader)
-		return {};
-
 	std::shared_ptr<QImage> source_mask;
 	bool used_cached_scaled = false;
+	bool is_still = false;
+	uint64_t source_version = 0;
 	#pragma omp critical (open_effect_mask_reader)
 	{
-		try {
+		// Another thread can clear the mask reader at any time, so only
+		// look at it while holding the lock.
+		if (mask_reader) try {
 			if (!mask_reader->IsOpen())
 				mask_reader->Open();
+			is_still = mask_reader->info.has_single_image;
+			source_version = mask_source_version;
 
 			// The cached image carries its own size, so a request can
 			// never be handed a mask scaled for another size.
-			if (mask_reader->info.has_single_image &&
+			if (is_still &&
 				cached_single_mask_image &&
 				cached_single_mask_image->width() == width &&
 				cached_single_mask_image->height() == height) {
@@ -616,9 +623,10 @@ std::shared_ptr<QImage> EffectBase::ResolveReaderMaskImage(int width,int height,
 			Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
 	// Publish under the same lock that guards cache reads. Other threads may
 	// be requesting this mask at a different size (preview vs. thumbnails).
+	// Skip it if the mask source changed while this image was being scaled.
 	#pragma omp critical (open_effect_mask_reader)
 	{
-		if (mask_reader && mask_reader->info.has_single_image)
+		if (is_still && source_version == mask_source_version)
 			cached_single_mask_image = scaled_mask;
 	}
 	return scaled_mask;
@@ -626,14 +634,16 @@ std::shared_ptr<QImage> EffectBase::ResolveReaderMaskImage(int width,int height,
 
 std::shared_ptr<const FrameImage> EffectBase::ResolveReaderMaskSurface(int width, int height, int64_t frame_number) {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
-	if (!mask_reader)
-		return {};
 	std::shared_ptr<const FrameImage> surface;
 	std::shared_ptr<QImage> cpu_image;
 	bool still = true;
+	bool has_reader = false;
 	#pragma omp critical (open_effect_mask_reader)
 	{
-		try {
+		// Another thread can clear the mask reader at any time, so only
+		// look at it while holding the lock.
+		has_reader = mask_reader != nullptr;
+		if (has_reader) try {
 			if (!mask_reader->IsOpen())
 				mask_reader->Open();
 			// Still images are scaled and uploaded once, then reused.
@@ -653,6 +663,8 @@ std::shared_ptr<const FrameImage> EffectBase::ResolveReaderMaskSurface(int width
 				std::string("EffectBase::ResolveReaderMaskSurface unable to read mask frame: ") + e.what());
 		}
 	}
+	if (!has_reader)
+		return {};
 	if (surface) {
 		// One GPU pass converts decoder formats to RGBA and scales to the target.
 		const QTransform scale = QTransform::fromScale(double(width) / surface->GetWidth(),

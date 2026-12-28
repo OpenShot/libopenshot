@@ -60,6 +60,22 @@ void Settings::BoundImageSize(int& width, int& height) const
 	}
 }
 
+void Settings::BoundFrameSize(int& width, int& height) const
+{
+	if (width <= 0 || height <= 0)
+		return;
+
+	// Scale both sides together, so the frame keeps its aspect ratio
+	const int limit = EffectiveMaxImageDimension();
+	const int longest = std::max(width, height);
+	if (longest > limit) {
+		const double factor = double(limit) / double(longest);
+		width = std::max(1, int(width * factor));
+		height = std::max(1, int(height * factor));
+	}
+	BoundImageSize(width, height);
+}
+
 void Settings::ApplyOpenMPSettings()
 {
 	const int requested_threads = EffectiveOMPThreads();

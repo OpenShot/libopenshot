@@ -303,3 +303,33 @@ TEST_CASE("Concurrent still mask requests keep each requested size", "[effect][m
 	CHECK(failures == 0);
 	std::remove(path.c_str());
 }
+
+TEST_CASE("Clearing a still mask during requests never crashes", "[effect][mask_effect]") {
+	struct ReaderMask : Mask {
+		using EffectBase::ResolveReaderMaskImage;
+	};
+	const auto path = create_mask_png({0, 255});
+	ReaderMask mask;
+	mask.MaskReader(new QtImageReader(path));
+	int failures = 0;
+	#pragma omp parallel for num_threads(4) reduction(+:failures)
+	for (int i = 0; i < 4096; ++i) {
+		// Some requests swap or clear the mask source while others read it
+		if (i % 16 == 0) {
+			mask.MaskReader(nullptr);
+			continue;
+		}
+		if (i % 16 == 8) {
+			mask.MaskReader(new QtImageReader(path));
+			continue;
+		}
+		const QSize size(64 + i % 3, 72 + i % 5);
+		auto image = mask.ResolveReaderMaskImage(size.width(), size.height(), 1);
+		// No mask is fine while it is cleared; a wrong-sized one never is
+		if (image && image->size() != size)
+			++failures;
+	}
+	CHECK(failures == 0);
+	mask.MaskReader(nullptr);
+	std::remove(path.c_str());
+}
