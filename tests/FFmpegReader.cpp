@@ -654,6 +654,248 @@ TEST_CASE( "Multiple_Open_and_Close", "[libopenshot][ffmpegreader]" )
 	r.Close();
 }
 
+// The raw-stream*.hevc examples are 60 gray frames, 160x120, with no container:
+// no duration, no timestamps and no seek index. Frame N has luma 16 + 3 * (N - 1),
+// so each frame is a little brighter than the one before it.
+static int raw_stream_gray(std::shared_ptr<Frame> f) {
+	return f->GetPixels(60)[80 * 4];
+}
+
+static Approx raw_stream_expected_gray(int frame) {
+	return Approx((frame - 1) * 3 * 255.0 / 219.0).margin(1.5);
+}
+
+TEST_CASE( "Raw_HEVC_Stream_Reports_Length_And_Frame_Rate", "[libopenshot][ffmpegreader]" )
+{
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream.hevc");
+	r.Open();
+
+	// A stream with no duration is not a one hour still image
+	CHECK(r.info.has_video);
+	CHECK_FALSE(r.info.has_audio);
+	CHECK_FALSE(r.info.has_single_image);
+	CHECK(r.info.video_length == 60);
+	CHECK(r.info.fps.num == 20);
+	CHECK(r.info.fps.den == 1);
+	CHECK(r.info.duration == Approx(3.0f).margin(0.001));
+	CHECK(r.GetIsDurationKnown());
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_HEVC_Stream_Returns_Each_Frame", "[libopenshot][ffmpegreader]" )
+{
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream.hevc");
+	r.Open();
+
+	// Every frame number is its own picture, in order
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+	CHECK(raw_stream_gray(r.GetFrame(1)) != raw_stream_gray(r.GetFrame(2)));
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_HEVC_Stream_Seeks_Forwards_And_Backwards", "[libopenshot][ffmpegreader]" )
+{
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream.hevc");
+	r.Open();
+
+	// Jumps in both directions, landing on, just before and just after keyframes
+	// (every 10th frame), and on the first and last frames
+	for (int i : {1, 55, 2, 60, 41, 40, 39, 33, 1, 51, 50, 12, 60, 59}) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_HEVC_Stream_With_B_Frames_Seeks_To_Exact_Frames", "[libopenshot][ffmpegreader]" )
+{
+	// Same pictures at 30 fps, encoded with B-frames and open GOPs: packets are
+	// not in display order, and some frames are decoded after a keyframe but shown before it
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream-bframes.hevc");
+	r.Open();
+
+	CHECK_FALSE(r.info.has_single_image);
+	CHECK(r.info.video_length == 60);
+	CHECK(r.info.fps.num == 30);
+	CHECK(r.info.fps.den == 1);
+	CHECK(r.info.duration == Approx(2.0f).margin(0.001));
+
+	for (int i : {1, 2, 3, 56, 60, 40, 41, 42, 39, 33, 4, 50, 51, 52, 49, 60, 1}) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+
+	// Reading straight through after the seeks still gives every frame
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_H264_Stream_With_B_Frames_Returns_Exact_Frames", "[libopenshot][ffmpegreader]" )
+{
+	// The same 60 gray frames as raw-stream.hevc, as H.264 at 25 fps with B-frames and open GOPs
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream.h264");
+	r.Open();
+
+	CHECK_FALSE(r.info.has_single_image);
+	CHECK(r.info.video_length == 60);
+	CHECK(r.info.fps.num == 25);
+	CHECK(r.info.fps.den == 1);
+	CHECK(r.info.duration == Approx(2.4f).margin(0.001));
+
+	for (int i : {1, 2, 56, 60, 40, 41, 42, 39, 33, 4, 50, 51, 52, 49, 60, 1}) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_H264_Stream_Starting_Mid_GOP_Counts_From_First_Keyframe", "[libopenshot][ffmpegreader]" )
+{
+	// A 60 frame stream with a keyframe every 10 frames, cut so that it starts 4
+	// frames in. The 6 packets before the first keyframe cannot be decoded, so the
+	// video is the 50 frames from that keyframe on (pictures 11 to 60 of the original).
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream-cut.h264");
+	r.Open();
+
+	CHECK(r.info.video_length == 50);
+	CHECK(r.info.duration == Approx(2.0f).margin(0.001));
+
+	// A frame reached by reading in order and by seeking is the same picture
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i + 10));
+	}
+	for (int i : {1, 45, 2, 50, 31, 30, 12, 49, 36}) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i + 10));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_H264_Stream_With_Damaged_Packet_Keeps_Frame_Numbers", "[libopenshot][ffmpegreader]" )
+{
+	// The packet of frame 25 is damaged and decodes to nothing. The frames up to
+	// the next keyframe (31) depend on it; every other frame keeps its own number.
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream-damaged.h264");
+	r.Open();
+
+	CHECK(r.info.video_length == 60);
+
+	// Reading in order, past the damage
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		auto f = r.GetFrame(i);
+		if (i < 25 || i > 30)
+			CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+	CHECK(raw_stream_gray(r.GetFrame(59)) != raw_stream_gray(r.GetFrame(60)));
+
+	// Seeking gives the same frames
+	for (int i : {45, 58, 59, 60, 35, 31, 24, 1}) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_MPEG2_Stream_With_B_Frames_Returns_Exact_Frames", "[libopenshot][ffmpegreader]" )
+{
+	// Raw MPEG-2 packets carry timestamps made up by FFmpeg in the order they are
+	// stored, which is not the order the frames are shown (B-frames)
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "raw-stream.m2v");
+	r.Open();
+
+	CHECK_FALSE(r.info.has_single_image);
+	CHECK(r.info.video_length == 60);
+	CHECK(r.info.fps.num == 25);
+	CHECK(r.info.fps.den == 1);
+
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i));
+	}
+	for (int i : {1, 56, 2, 60, 40, 41, 39, 33, 60, 59, 1}) {
+		auto f = r.GetFrame(i);
+		CHECK(f->number == i);
+		CHECK(raw_stream_gray(f) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Container_Without_Duration_Keeps_Its_Frame_Rate", "[libopenshot][ffmpegreader]" )
+{
+	// A WebM file written to a pipe has timestamps but no duration. Its frame
+	// rate comes from those timestamps, and its length from the time they cover.
+	FFmpegReader r(std::string(TEST_MEDIA_PATH) + "no-duration.webm");
+	r.Open();
+
+	CHECK_FALSE(r.info.has_single_image);
+	CHECK(r.info.fps.num == 30);
+	CHECK(r.info.fps.den == 1);
+	CHECK(r.info.video_length == 60);
+	CHECK(r.info.duration == Approx(2.0f).margin(0.001));
+
+	for (int i = 1; i <= r.info.video_length; ++i) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i));
+	}
+	for (int i : {55, 2, 60, 33, 1}) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
+TEST_CASE( "Raw_Stream_SetJson_Replaces_Saved_Still_Image_Info", "[libopenshot][ffmpegreader][json]" )
+{
+	// Readers saved before raw streams were read as video describe them as a one hour still image
+	const std::string path = std::string(TEST_MEDIA_PATH) + "raw-stream.hevc";
+	Json::Value saved;
+	{
+		FFmpegReader fresh(path);
+		saved = fresh.JsonValue();
+	}
+	saved["has_single_image"] = true;
+	saved["video_length"] = "72000";
+	saved["duration"] = 3600.0;
+	saved["fps"]["num"] = 1000000000;
+	saved["fps"]["den"] = 50000001;
+
+	FFmpegReader r(path, false);
+	r.SetJsonValue(saved);
+	CHECK(r.info.has_single_image);
+	r.Open();
+
+	CHECK_FALSE(r.info.has_single_image);
+	CHECK(r.info.video_length == 60);
+	CHECK(r.info.fps.num == 20);
+	CHECK(r.info.fps.den == 1);
+	CHECK(r.info.duration == Approx(3.0f).margin(0.001));
+	for (int i : {1, 2, 45, 60, 12}) {
+		CHECK(raw_stream_gray(r.GetFrame(i)) == raw_stream_expected_gray(i));
+	}
+
+	r.Close();
+}
+
 TEST_CASE( "Static_Image_PNG_Reports_Single_Image", "[libopenshot][ffmpegreader]" )
 {
 	std::stringstream path;

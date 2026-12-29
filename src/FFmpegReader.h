@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "AudioLocation.h"
 #include "CacheMemory.h"
@@ -245,6 +246,33 @@ namespace openshot {
 		int source_height = 0;
 		double source_rotation = 0.0;
 
+		/// A video stream with no duration, found by scanning its packets once when
+		/// the file is opened. Mostly streams with no container (.hevc, .h264, .m2v),
+		/// which also have no timestamps and no seek index.
+		struct RawVideoStream {
+			bool scanned = false;        ///< The packet scan has run (it runs once per reader)
+			bool found = false;          ///< More than one video packet and no duration: a video, not a still image
+			bool no_timestamps = false;  ///< Packet timestamps are missing or unreliable, so frames are numbered by packet order
+			int64_t packet_count = 0;    ///< Number of video packets (one per frame), from the first keyframe on
+			int64_t skipped_packets = 0; ///< Packets before the first keyframe, which cannot be decoded
+			openshot::Fraction fps{0, 1}; ///< Frame rate from the packet durations (0/1 when unknown)
+			double timestamp_seconds = 0.0; ///< Time covered by the packet timestamps (when they exist)
+			std::vector<std::pair<int64_t, int64_t>> keyframes; ///< Packet index and byte offset of each keyframe
+
+			// Position while decoding. Packets and frames are numbered from 0 at the
+			// first keyframe, and reset when the file is reopened or seeked.
+			int64_t next_packet = 0;     ///< Index of the next video packet to be read
+			int64_t next_frame = 0;      ///< Index of the next decoded frame, in display order
+			int64_t drop_before = 0;     ///< Frames from packets before this one have no known number and are dropped
+			bool skip_frame = false;     ///< The frame just decoded is one of those
+
+			// Frames decoded after a keyframe but shown before it (streams with B-frames)
+			int64_t shown_keyframe = -1; ///< Packet index of the last keyframe that left the decoder
+			int64_t leading_keyframe = -1; ///< Keyframe whose earlier-shown frames are being counted
+			int64_t leading_count = 0;   ///< How many of them have left the decoder so far
+		};
+		RawVideoStream raw_video;
+
 		// Cached conversion contexts and frames for performance
 		SwsContext *img_convert_ctx = nullptr;        ///< Cached video scaler context
 		double hdr_peak_nits = 0.0;                   ///< HDR10 content peak from metadata (0 = unknown)
@@ -293,6 +321,25 @@ namespace openshot {
 
 		/// Get an AVFrame (if any)
 		bool GetAVFrame();
+
+		/// Count the packets of a video stream that has no duration, and note its keyframes
+		void ScanRawVideoStream();
+
+		/// Length in seconds of a scanned stream with no duration (0 when it is not one)
+		double RawVideoDurationSeconds() const;
+
+		/// True when the codec shows frames in a different order than it stores them (B-frames)
+		bool RawVideoReordersFrames() const;
+
+		/// Seek a raw video stream to the keyframe at or before a frame, using the scanned byte offsets
+		bool SeekRawVideoStream(int64_t target_frame);
+
+		/// Set video_pts for a frame decoded from a raw video stream without timestamps.
+		/// Returns false when the frame number is not known yet and the frame must be dropped.
+		bool NumberRawVideoFrame(int64_t decoded_pts);
+
+		/// Timestamp given to frame or packet number `index` (0-based) of a raw video stream
+		int64_t RawVideoIndexToPTS(int64_t index) const;
 
 		/// Record a decode error from a hardware decoder, and whether it broke the decoder
 		void NoteHardwareDecodeFailure(int err, const char* stage);
