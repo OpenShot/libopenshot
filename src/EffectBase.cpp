@@ -632,6 +632,54 @@ std::shared_ptr<QImage> EffectBase::ResolveReaderMaskImage(int width,int height,
 	return scaled_mask;
 }
 
+// Fast viewport: can this effect, and any mask it uses, work on part of the clip image?
+bool EffectBase::CanProcessViewport() const {
+	if (!info.has_video)
+		return true;
+	if (!SupportsViewport())
+		return false;
+	// The shared mask blend stretches the mask over the whole frame it is given
+	return HandlesMaskInternally() || (!mask_reader && mask_source_id.empty());
+}
+
+// Fast viewport: the reader mask for the part of the source image a frame holds
+std::shared_ptr<QImage> EffectBase::ViewportMaskImage(const Frame& frame, int width, int height, int64_t frame_number) {
+	std::shared_ptr<QImage> source_mask;
+	#pragma omp critical (open_effect_mask_reader)
+	{
+		// Another thread can clear the mask reader at any time, so only
+		// look at it while holding the lock.
+		if (mask_reader) try {
+			if (!mask_reader->IsOpen())
+				mask_reader->Open();
+			auto source_frame = mask_reader->GetFrame(MapMaskFrameNumber(frame_number));
+			if (source_frame && source_frame->GetImage() && !source_frame->GetImage()->isNull())
+				source_mask = std::make_shared<QImage>(*source_frame->GetImage());
+		} catch (const std::exception& e) {
+			Logger::Instance()->Log(
+				std::string("EffectBase::ViewportMaskImage unable to read mask frame: ") + e.what());
+			source_mask.reset();
+		}
+	}
+	if (!source_mask || source_mask->isNull() || width <= 0 || height <= 0)
+		return {};
+
+	// The mask is stretched over the whole source image. Draw only the part
+	// of it that sits over this frame's part of the source.
+	const QSize source_size = frame.ViewportSourceSize();
+	const QRectF rect = frame.ViewportRect();
+	auto mask = std::make_shared<QImage>(width, height, QImage::Format_RGBA8888_Premultiplied);
+	mask->fill(Qt::transparent);
+	QPainter painter(mask.get());
+	painter.setCompositionMode(QPainter::CompositionMode_Source);
+	painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+	painter.scale(width / rect.width(), height / rect.height());
+	painter.translate(-rect.x(), -rect.y());
+	painter.drawImage(QRectF(0, 0, source_size.width(), source_size.height()), *source_mask);
+	painter.end();
+	return mask;
+}
+
 std::shared_ptr<const FrameImage> EffectBase::ResolveReaderMaskSurface(int width, int height, int64_t frame_number) {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 	std::shared_ptr<const FrameImage> surface;

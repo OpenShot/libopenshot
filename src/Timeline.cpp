@@ -711,6 +711,24 @@ std::shared_ptr<Frame> Timeline::apply_effects(std::shared_ptr<Frame> frame, int
 	return frame;
 }
 
+// Fast viewport: can every timeline effect on this layer and frame work on part of the clip image?
+bool Timeline::EffectsSupportViewport(int64_t timeline_frame_number, int layer)
+{
+	const double fpsD = info.fps.ToDouble();
+	for (auto effect : effects)
+	{
+		// Only effects applied to the clip image (before its transform) matter
+		if (effect->Layer() != layer || !effect->info.apply_before_clip)
+			continue;
+		const int64_t effect_start_position = static_cast<int64_t>(std::llround(effect->Position() * fpsD)) + 1;
+		const int64_t effect_end_position = static_cast<int64_t>(std::llround((effect->Position() + effect->Duration()) * fpsD));
+		if (effect_start_position <= timeline_frame_number && effect_end_position >= timeline_frame_number &&
+			!effect->CanProcessViewport())
+			return false;
+	}
+	return true;
+}
+
 // Get or generate a blank frame
 std::shared_ptr<Frame> Timeline::GetOrCreateFrame(std::shared_ptr<Frame> background_frame, Clip* clip, int64_t number, openshot::TimelineInfoStruct* options)
 {

@@ -20,6 +20,7 @@
 #include "effects/CropHelpers.h"
 
 #include <algorithm>
+#include <cmath>
 #include <QString>
 #include <QImage>
 #include <QPainter>
@@ -145,6 +146,8 @@ void QtImageReader::Close()
         // Delete the image
         image.reset();
         cached_image.reset();
+        viewport_levels.clear();
+        viewport_svg_size = QSize();
 
         info.vcodec = "";
         info.acodec = "";
@@ -192,6 +195,86 @@ std::shared_ptr<Frame> QtImageReader::GetFrame(int64_t requested_frame)
     image_frame->AddImage(cached_image);
 
     // return frame object
+    return image_frame;
+}
+
+// Fast viewport: get only part of the image
+std::shared_ptr<Frame> QtImageReader::GetViewportFrame(int64_t requested_frame, QRectF rect, double density)
+{
+    if (!is_open)
+        throw ReaderClosed("The Image is closed.  Call Open() before calling this method.", path.toStdString());
+
+    const std::lock_guard<std::recursive_mutex> lock(getFrameMutex);
+
+    // An SVG has no pixels of its own, so rasterize it once at the size the clip
+    // needs (never past the image size limit) and take the wanted area from that.
+    const QString lower_path = path.toLower();
+    if (lower_path.endsWith(".svg") || lower_path.endsWith(".svgz")) {
+        const QSize svg_size = calculate_max_size();
+        if (viewport_svg_size != svg_size) {
+            load_svg_path(path);
+            viewport_svg_size = svg_size;
+        }
+    }
+
+    // Level 0 is the full size image. Each later level is half the size of the
+    // one before, built the first time a zoomed out request needs it.
+    if (viewport_levels.empty() || viewport_levels.front() != image) {
+        viewport_levels.clear();
+        viewport_levels.push_back(image);
+    }
+    const double unit_width = std::max(1, info.width);
+    const double unit_height = std::max(1, info.height);
+
+    // Use the smallest level that still has the detail this request needs
+    const double full_density = std::max(image->width() / unit_width, image->height() / unit_height);
+    const double wanted = (std::isfinite(density) && density > 0.0) ? density : full_density;
+    size_t level = 0;
+    while (full_density / double(1 << (level + 1)) >= wanted) {
+        if (level + 1 >= viewport_levels.size()) {
+            const auto& previous = viewport_levels.back();
+            if (previous->width() < 128 || previous->height() < 128)
+                break;
+            viewport_levels.push_back(std::make_shared<QImage>(previous->scaled(
+                previous->width() / 2, previous->height() / 2,
+                Qt::IgnoreAspectRatio, Qt::SmoothTransformation)));
+        }
+        level++;
+    }
+    const auto& source = viewport_levels[level];
+    const double pixels_x = source->width() / unit_width;
+    const double pixels_y = source->height() / unit_height;
+
+    // Take whole pixels, plus a small margin so the edges filter cleanly and the
+    // clip can place the image at an exact (fractional) position.
+    const int margin = 2;
+    int left = int(std::floor(rect.left() * pixels_x)) - margin;
+    int top = int(std::floor(rect.top() * pixels_y)) - margin;
+    int right = int(std::ceil(rect.right() * pixels_x)) + margin;
+    int bottom = int(std::ceil(rect.bottom() * pixels_y)) + margin;
+    left = std::max(0, std::min(left, source->width() - 1));
+    top = std::max(0, std::min(top, source->height() - 1));
+    right = std::max(left + 1, std::min(right, source->width()));
+    bottom = std::max(top + 1, std::min(bottom, source->height()));
+    QImage part = source->copy(QRect(left, top, right - left, bottom - top));
+
+    // A request for less detail than this level holds is shrunk to fit, so the
+    // frame is never much larger than what will be shown.
+    int out_width = std::max(1, int(std::ceil(part.width() * std::min(1.0, wanted / pixels_x))));
+    int out_height = std::max(1, int(std::ceil(part.height() * std::min(1.0, wanted / pixels_y))));
+    Settings::Instance()->BoundImageSize(out_width, out_height);
+    if (out_width != part.width() || out_height != part.height())
+        part = part.scaled(out_width, out_height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
+    auto sample_count = Frame::GetSamplesPerFrame(
+        requested_frame, info.fps, info.sample_rate, info.channels);
+    auto image_frame = std::make_shared<Frame>(
+            requested_frame, part.width(), part.height(), "#000000",
+            sample_count, info.channels);
+    image_frame->AddImage(std::make_shared<QImage>(part));
+    image_frame->SetViewport(QSize(info.width, info.height),
+                             QRectF(left / pixels_x, top / pixels_y,
+                                    (right - left) / pixels_x, (bottom - top) / pixels_y));
     return image_frame;
 }
 

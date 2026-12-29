@@ -118,6 +118,9 @@ namespace openshot
 		/// Optional override for effects that apply mask processing inside GetFrame().
 		virtual bool HandlesMaskInternally() const { return false; }
 
+		/// Fast viewport: the reader mask for the part of the source image a frame holds
+		std::shared_ptr<QImage> ViewportMaskImage(const Frame& frame, int width, int height, int64_t frame_number);
+
 		/// Effects with a Vulkan path keep masked GPU frames on the GPU.
 		virtual bool RendersOnVulkan() const { return false; }
 
@@ -201,6 +204,14 @@ namespace openshot
 		std::shared_ptr<openshot::Frame> ProcessFrame(std::shared_ptr<openshot::Frame> frame, int64_t frame_number);
 
 		/// Get the common mask reader.
+		/// Fast viewport: can this effect work on a frame that holds only part of
+		/// the clip image (see Frame::HasViewport)? Only effects that treat every
+		/// pixel alone, or that place themselves using the frame's viewport, can.
+		virtual bool SupportsViewport() const { return false; }
+
+		/// Fast viewport: SupportsViewport(), and any mask this effect uses can follow along
+		bool CanProcessViewport() const;
+
 		ReaderBase* MaskReader() { return mask_reader; }
 		const ReaderBase* MaskReader() const { return mask_reader; }
 

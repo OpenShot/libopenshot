@@ -68,6 +68,7 @@ set(OPENSHOT_TESTS
   Point
   Profiles
   QtPlayer
+  FastViewport
   QtImageReader
   QtTextReader
   ReaderBase

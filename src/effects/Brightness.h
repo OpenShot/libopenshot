@@ -48,6 +48,8 @@ namespace openshot
 
 	public:
 		bool RendersOnVulkan() const override { return true; }
+		/// Every pixel is changed on its own, so part of an image works the same
+		bool SupportsViewport() const override { return true; }
 		bool MaskDrivesAmount(int64_t frame_number) const override { return UseCustomMaskBlend(frame_number); }
 		Keyframe brightness;	///< Brightness keyframe. A constant value here will prevent animation.
 		Keyframe contrast;		///< Contrast keyframe.

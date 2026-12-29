@@ -72,6 +72,10 @@ std::shared_ptr<openshot::Frame> Mask::GetFrame(std::shared_ptr<openshot::Frame>
                 if(auto* source=ResolveMaskSourceEffect()) {
                     mask=ResolveGeneratedMaskSurface(surface,frame_number);
                     if(!mask) mask=SolidVulkanImage(surface->GetWidth(),surface->GetHeight(),Qt::black);
+                } else if(frame->HasViewport()) {
+                    // The frame holds part of the clip image, so use the matching part of the mask
+                    auto part=ViewportMaskImage(*frame,surface->GetWidth(),surface->GetHeight(),frame_number);
+                    if(part && !part->isNull()) mask=UploadVulkanImage(*part);
                 } else mask=ResolveReaderMaskSurface(surface->GetWidth(),surface->GetHeight(),frame_number);
             }
             if (surface && !mask) return frame;
@@ -92,7 +96,9 @@ std::shared_ptr<openshot::Frame> Mask::GetFrame(std::shared_ptr<openshot::Frame>
 		return frame;
 
 	// No reader (bail on applying the mask)
-	auto original_mask = ResolveMaskImage(frame_image, frame_number);
+	auto original_mask = (frame->HasViewport() && MaskSourceId().empty())
+		? ViewportMaskImage(*frame, frame_image->width(), frame_image->height(), frame_number)
+		: ResolveMaskImage(frame_image, frame_number);
 	if (!original_mask || original_mask->isNull())
 		return frame;
 
