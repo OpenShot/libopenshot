@@ -2259,9 +2259,13 @@ bool Clip::viewport_request(int64_t frame_number, int64_t timeline_frame_number,
 	if (!static_cast<Timeline*>(timeline)->EffectsSupportViewport(timeline_frame_number, Layer()))
 		return false;
 
-	// Not worth it unless the whole image would be much larger than the timeline frame
+	// A moderately enlarged image is cheaper to keep whole: it is built once and
+	// reused while the clip moves, rotates or fades. Use the viewport only when
+	// the whole image would be large, and larger than the timeline frame.
 	const QSize whole = still->RequestedSize();
-	if (int64_t(whole.width()) * whole.height() <= 2 * int64_t(canvas_size.width()) * canvas_size.height())
+	const int64_t whole_pixels = int64_t(whole.width()) * whole.height();
+	const int64_t canvas_pixels = int64_t(canvas_size.width()) * canvas_size.height();
+	if (whole_pixels <= Settings::Instance()->FAST_VIEWPORT_MIN_PIXELS || whole_pixels <= 2 * canvas_pixels)
 		return false;
 
 	// Find the part of the source image that lands on the timeline frame

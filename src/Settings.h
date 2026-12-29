@@ -137,6 +137,11 @@ namespace openshot {
 		/// build only the visible part instead of the whole enlarged image.
 		bool FAST_VIEWPORT = true;
 
+		/// Fast viewport: an enlarged still image with fewer pixels than this is
+		/// kept whole, so it is built once and reused while the clip moves,
+		/// rotates or fades (32 million pixels is about 128 MB).
+		int FAST_VIEWPORT_MIN_PIXELS = 32000000;
+
 		/// Return MAX_IMAGE_DIMENSION limited to the range the image libraries support
 		int EffectiveMaxImageDimension() const;
 

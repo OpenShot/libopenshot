@@ -46,10 +46,18 @@ struct CpuBackend {
 };
 
 // Turn the fast viewport on or off for one scope
+// These tests use small images, so the size at which it starts is lowered too
 struct ViewportSetting {
 	const bool previous = Settings::Instance()->FAST_VIEWPORT;
-	explicit ViewportSetting(bool enabled) { Settings::Instance()->FAST_VIEWPORT = enabled; }
-	~ViewportSetting() { Settings::Instance()->FAST_VIEWPORT = previous; }
+	const int previous_min_pixels = Settings::Instance()->FAST_VIEWPORT_MIN_PIXELS;
+	explicit ViewportSetting(bool enabled) {
+		Settings::Instance()->FAST_VIEWPORT = enabled;
+		Settings::Instance()->FAST_VIEWPORT_MIN_PIXELS = 0;
+	}
+	~ViewportSetting() {
+		Settings::Instance()->FAST_VIEWPORT = previous;
+		Settings::Instance()->FAST_VIEWPORT_MIN_PIXELS = previous_min_pixels;
+	}
 };
 
 // A smooth picture: easy to compare between two ways of scaling it
