@@ -616,6 +616,22 @@ void FFmpegWriter::SetOption(StreamType stream, std::string name, std::string va
 						c->bit_rate = (int) (mbs);
 				}
 			}
+		} else if (name == "qp" && stream == VIDEO_STREAM && info.vcodec == "libx264") {
+			// x264's QP range depends on the encoder pixel format's bit depth.
+			const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(c->pix_fmt);
+			if (!desc || desc->nb_components == 0 || desc->comp[0].depth < 8 ||
+				value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+				throw InvalidOptions("Invalid libx264 QP", path);
+			const int max_qp = 51 + 6 * (desc->comp[0].depth - 8);
+			int qp = 0;
+			for (char digit : value) {
+				qp = qp * 10 + (digit - '0');
+				if (qp > max_qp)
+					throw InvalidOptions("Invalid libx264 QP", path);
+			}
+			if (av_opt_set_int(c->priv_data, "qp", qp, 0) < 0)
+				throw InvalidOptions("Invalid libx264 QP", path);
+			c->bit_rate = 0;
 		} else if (name == "qp") {
 			// encode quality and special settings like lossless
 #if (LIBAVCODEC_VERSION_MAJOR >= 58)
