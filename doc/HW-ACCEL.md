@@ -177,6 +177,10 @@ actual FFmpeg build and driver stack in use.
 The following settings are used by libopenshot to enable, disable, and control
 hardware acceleration features.
 
+Both thread preferences are initialized by Settings from `omp_get_num_procs()`,
+with a minimum of two. Applications can override these preferences; individual
+FFmpeg codec contexts may apply additional limits.
+
 ```cpp
 /// Use video codec for faster video decoding (if supported)
 int HARDWARE_DECODER = 0;
@@ -190,11 +194,11 @@ int HARDWARE_DECODER = 0;
    6 - Linux VDPAU
    7 - Intel QSV */
 
-/// Number of threads of OpenMP
-int OMP_THREADS = 12;
+/// OpenMP thread preference (initialized from available processors, minimum 2)
+int OMP_THREADS;
 
-/// Number of threads that FFmpeg uses
-int FF_THREADS = 8;
+/// FFmpeg thread preference (same hardware-derived default; codecs may impose limits)
+int FF_THREADS;
 
 /// Maximum rows that hardware decode can handle
 int DE_LIMIT_HEIGHT_MAX = 1100;
