@@ -356,6 +356,29 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
             CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::red));
         }
     }
+#ifndef __APPLE__
+    // Drop the last application reference immediately after submission, before Qt composes.
+    preview.makeCurrent();
+    auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(
+        openshot::SolidVulkanImage(64, 64, Qt::green));
+    REQUIRE(image);
+    auto source = std::make_shared<openshot::VulkanFrameImage>(image->GetFrame(), true);
+    std::weak_ptr<const openshot::VulkanFrameImage> pending = source;
+    auto frame = std::make_shared<openshot::Frame>();
+    frame->AddDeferredImage(source);
+    preview.presenter.Present(frame);
+    REQUIRE(preview.presenter.Draw(0, 0, 64, 64));
+    preview.presenter.Clear();
+    frame.reset();
+    source.reset();
+    CHECK_FALSE(pending.expired());
+    frame = std::make_shared<openshot::Frame>();
+    frame->AddDeferredImage(image);
+    preview.presenter.Present(frame);
+    REQUIRE(preview.presenter.Draw(0, 0, 64, 64));
+    CHECK(pending.expired());
+    preview.doneCurrent();
+#endif
     CHECK(openshot::VulkanFrameReadbackCount() == readbacks);
     if (uiTransitions) {
         CHECK(compositions > 0);

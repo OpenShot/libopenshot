@@ -461,6 +461,38 @@ TEST_CASE("Vulkan export recovers from an incompatible GPU surface", "[vulkan][h
     CHECK(image->pixelColor(128,128).blue()<25);
     reader.Close();
 }
+TEST_CASE("Vulkan YUV readback preserves the last column at unaligned widths", "[vulkan][readback]") {
+    if (!VulkanAvailable()) return;
+    AVBufferRef* raw_device = nullptr;
+    REQUIRE(openshot::CreateSharedVulkanDevice(&raw_device) >= 0);
+    Buffer device(raw_device);
+    Buffer pool(av_hwframe_ctx_alloc(device.get()));
+    REQUIRE(pool);
+    auto* context = reinterpret_cast<AVHWFramesContext*>(pool->data);
+    context->format = AV_PIX_FMT_VULKAN;
+    context->sw_format = AV_PIX_FMT_YUV420P;
+    context->width = 318;
+    context->height = 18;
+    REQUIRE(av_hwframe_ctx_init(pool.get()) >= 0);
+    Frame cpu(av_frame_alloc()), gpu(av_frame_alloc());
+    REQUIRE(cpu);
+    REQUIRE(gpu);
+    cpu->format = context->sw_format;
+    cpu->width = context->width;
+    cpu->height = context->height;
+    REQUIRE(av_frame_get_buffer(cpu.get(), 0) >= 0);
+    for (int plane = 0; plane < 3; ++plane) {
+        const int rows = plane ? cpu->height / 2 : cpu->height;
+        std::fill_n(cpu->data[plane], rows * cpu->linesize[plane], plane ? 128 : 235);
+    }
+    REQUIRE(av_hwframe_get_buffer(pool.get(), gpu.get(), 0) >= 0);
+    REQUIRE(av_hwframe_transfer_data(gpu.get(), cpu.get(), 0) >= 0);
+    auto pixels = openshot::VulkanFrameImage(gpu.get()).Materialize();
+    REQUIRE(pixels.size() == QSize(318, 18));
+    CHECK(pixels.pixelColor(317, 17).red() >= 250);
+    CHECK(pixels.format() == QImage::Format_RGBA8888_Premultiplied);
+}
+
 TEST_CASE("Vulkan affine surfaces preserve alpha color and ownership", "[vulkan][hardware]") {
     if(!VulkanAvailable()) return;
     AVBufferRef* device_ptr=nullptr;

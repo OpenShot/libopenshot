@@ -37,6 +37,7 @@ extern "C" {
 #include "effects/CropHelpers.h"
 
 #include "FFmpegReader.h"
+#include "QtUtilities.h"
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
@@ -2659,7 +2660,7 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 				"src_height", src_height);
 		}
 #endif
-		free(buffer);
+		aligned_free(buffer);
 		AV_RESET_FRAME(pFrameRGB);
 		RemoveAVFrame(pFrame);
 		pFrame = NULL;

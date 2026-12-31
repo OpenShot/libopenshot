@@ -205,6 +205,8 @@ struct SharedTarget {
     VkFence copy_fence = VK_NULL_HANDLE;
     bool pending = false;
     bool copy_pending = false;
+    // PresentFrame and Clear can replace the displayed image before the copy completes.
+    std::shared_ptr<const VulkanFrameImage> copy_source;
     GLuint gl_memory = 0, gl_pixels = 0, texture = 0, gl_semaphores[2] = {0, 0}, buffer = 0, vertex_array = 0;
     std::unique_ptr<QOpenGLShaderProgram> program;
     PFNGLWAITSEMAPHOREEXTPROC wait_semaphore = nullptr;
@@ -388,6 +390,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         if (!target.copy_pending) return;
         check(vkWaitForFences(target.device, 1, &target.copy_fence, VK_TRUE, UINT64_MAX), "Wait for presentation copy submission");
         target.copy_pending = false;
+        target.copy_source.reset();
         check(vkResetFences(target.device, 1, &target.copy_fence), "Reset presentation copy fence");
     }
     void waitPending() {
@@ -906,6 +909,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             copyInfo.pSignalSemaphores = copySignals;
             submit(copyInfo, target.copy_fence);
             target.copy_pending = true;
+            target.copy_source = surface;
             copyValue = ++image->sem_value[0];
             image->layout[0] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             image->access[0] = VK_ACCESS_TRANSFER_READ_BIT;

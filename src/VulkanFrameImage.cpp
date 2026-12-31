@@ -183,11 +183,16 @@ QImage VulkanFrameImage::Materialize() const {
             gpu_metrics::CurrentReason() + "; " + std::to_string(GetWidth()) + "x" + std::to_string(GetHeight()),
             Logger::LevelInfo);
     Check(av_frame_copy_props(cpu.get(), impl->frame.get()), "Copy Vulkan frame metadata");
-    QImage result(GetWidth(), GetHeight(), QImage::Format_RGBA8888);
-    if (result.isNull()) throw std::bad_alloc();
+    // libswscale can write a vector past the visible pixels on a short row.
+    // Let FFmpeg allocate the row stride and padding, including the last row.
+    auto result = AllocateFrame();
+    result->format = AV_PIX_FMT_RGBA;
+    result->width = GetWidth();
+    result->height = GetHeight();
+    Check(av_frame_get_buffer(result.get(), 0), "Allocate readback conversion pixels");
     checkpoint("color converter begin");
     auto* scaler = sws_getContext(cpu->width, cpu->height, AVPixelFormat(cpu->format),
-        result.width(), result.height(), AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        result->width, result->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!scaler) throw std::runtime_error("Unable to create Vulkan readback color converter");
     std::unique_ptr<SwsContext, decltype(&sws_freeContext)> owned_scaler(scaler, sws_freeContext);
     int space = SWS_CS_DEFAULT;
@@ -200,14 +205,13 @@ QImage VulkanFrameImage::Materialize() const {
     const int* coefficients = sws_getCoefficients(space);
     Check(sws_setColorspaceDetails(scaler, coefficients, cpu->color_range == AVCOL_RANGE_JPEG,
         coefficients, 1, 0, 1 << 16, 1 << 16), "Set readback color conversion");
-    uint8_t* output[] = {result.bits(), nullptr, nullptr, nullptr};
-    int strides[] = {result.bytesPerLine(), 0, 0, 0};
     checkpoint("pixel conversion begin");
-    Check(sws_scale(scaler, cpu->data, cpu->linesize, 0, cpu->height, output, strides), "Convert readback pixels");
+    Check(sws_scale(scaler, cpu->data, cpu->linesize, 0, cpu->height, result->data, result->linesize), "Convert readback pixels");
     checkpoint("pixel conversion complete; QImage conversion begin");
-    QImage converted = impl->premultiplied
-        ? QImage(result.constBits(), result.width(), result.height(), result.bytesPerLine(), QImage::Format_RGBA8888_Premultiplied).copy()
-        : result.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    const QImage pixels(static_cast<const uchar*>(result->data[0]), result->width, result->height,
+        result->linesize[0], impl->premultiplied ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGBA8888);
+    QImage converted = impl->premultiplied ? pixels.copy() : pixels.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    if (converted.isNull()) throw std::bad_alloc();
     checkpoint("QImage conversion complete");
     return converted;
 }
