@@ -14,6 +14,7 @@
 #include "ColorManagement.h"
 #include "Settings.h"
 #include <array>
+#include <atomic>
 #include "GpuDevices.h"
 #include "GpuMetrics.h"
 #include "FrameScope.h"
@@ -783,6 +784,82 @@ TEST_CASE("Vulkan uploads preserve row order after releasing preview pixels", "[
         CHECK(pixels.pixelColor(11, size.height() - 24) == QColor(Qt::red));
     }
 }
+
+TEST_CASE("CPU image upload copies padded rows without changing orientation", "[vulkan][upload]") {
+    if (!VulkanAvailable()) return;
+    const int width = 193, height = 109, stride = width * 4 + 36;
+    std::shared_ptr<const openshot::FrameImage> uploaded;
+    {
+        std::vector<uchar> storage(stride * height, 0x7f);
+        QImage pixels(storage.data(), width, height, stride, QImage::Format_RGBA8888_Premultiplied);
+        pixels.fill(QColor(100, 50, 150, 128));
+        pixels.setPixelColor(0, 0, Qt::red);
+        pixels.setPixelColor(width - 1, height - 1, Qt::blue);
+        uploaded = openshot::UploadVulkanImage(pixels);
+        pixels.fill(Qt::green);
+    }
+    auto pixels = uploaded->Materialize();
+    CHECK(pixels.pixelColor(0, 0) == QColor(Qt::red));
+    CHECK(pixels.pixelColor(width - 1, height - 1) == QColor(Qt::blue));
+    const auto middle = pixels.pixelColor(80, 50);
+    CHECK(std::abs(middle.red() - 100) <= 2);
+    CHECK(std::abs(middle.green() - 50) <= 2);
+    CHECK(std::abs(middle.blue() - 150) <= 2);
+    CHECK(middle.alpha() == 128);
+    uploaded.reset();
+    openshot::ReleaseVulkanUploads();
+}
+
+#ifndef __APPLE__
+// macOS returns a compositor-owned IOSurface instead of the original upload pool.
+TEST_CASE("Upload pools retire after bursts without invalidating retained images", "[vulkan][upload][memory]") {
+    if (!VulkanAvailable()) return;
+    openshot::ReleaseVulkanUploads();
+    const auto size = GENERATE(QSize(128, 64), QSize(2048, 1024));
+    const bool changing_sizes = GENERATE(false, true);
+    int created_pools = 0;
+    auto live_pools = std::make_shared<std::atomic<int>>(0);
+    const auto track_pool = [&](const std::shared_ptr<const openshot::FrameImage>& surface) {
+        auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(surface);
+        REQUIRE(image);
+        auto* context = reinterpret_cast<AVHWFramesContext*>(image->GetFrame()->hw_frames_ctx->data);
+        if (!context->user_opaque) {
+            REQUIRE(context->free == nullptr);
+            ++created_pools;
+            ++*live_pools;
+            context->user_opaque = new std::shared_ptr<std::atomic<int>>(live_pools);
+            context->free = [](AVHWFramesContext* context) {
+                auto* counter = static_cast<std::shared_ptr<std::atomic<int>>*>(context->user_opaque);
+                --**counter;
+                delete counter;
+            };
+        }
+    };
+    std::shared_ptr<const openshot::FrameImage> retained;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        std::vector<std::shared_ptr<const openshot::FrameImage>> burst;
+        const int count = size.width() == 128 ? 80 : 12;
+        for (int n = 0; n < count; ++n) {
+            const QSize upload_size(size.width() + (changing_sizes ? n % 12 : 0), size.height());
+            QImage pixels(upload_size, QImage::Format_RGBA8888_Premultiplied);
+            pixels.fill(Qt::red);
+            auto surface = openshot::UploadVulkanImage(pixels);
+            track_pool(surface);
+            burst.push_back(surface);
+            if (!retained) retained = surface;
+        }
+        burst.clear();
+        // At most eight cached sizes plus the explicitly retained old pool.
+        CHECK(live_pools->load() <= (changing_sizes ? 9 : 2));
+        CHECK(retained->Materialize().pixelColor(42, 21) == QColor(Qt::red));
+    }
+    CHECK(created_pools >= 3);
+    retained.reset();
+    openshot::ReleaseVulkanUploads();
+    CHECK(live_pools->load() == 0);
+}
+
+#endif
 
 TEST_CASE("CPU image uploads cache pixels and preserve alpha ownership", "[vulkan][hardware][upload]") {
     if (!VulkanAvailable()) return;
