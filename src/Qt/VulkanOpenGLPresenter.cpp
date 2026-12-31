@@ -65,6 +65,14 @@ void check(VkResult result, const char* operation) {
     ReportVulkanResult(result);
     throw std::runtime_error(std::string(operation) + ": " + VulkanResultName(result));
 }
+// A fence that depends on the other API's semaphore may never signal if a
+// driver drops that signal. The GUI thread must not wait for it forever.
+struct HandoffTimeout : std::runtime_error { using std::runtime_error::runtime_error; };
+uint64_t handoffTimeoutNs() {
+    bool set = false;
+    const int milliseconds = qEnvironmentVariableIntValue("OPENSHOT_PRESENTATION_TIMEOUT_MS", &set);
+    return uint64_t(set && milliseconds > 0 ? milliseconds : 5000) * 1000000ull;
+}
 void checkGl(QOpenGLFunctions* gl, const char* operation) {
     const GLenum error = gl->glGetError();
     if (error == GL_NO_ERROR) return;
@@ -205,6 +213,10 @@ struct SharedTarget {
     VkFence copy_fence = VK_NULL_HANDLE;
     bool pending = false;
     bool copy_pending = false;
+    // A handoff fence timed out: its work may never retire.
+    bool stalled = false;
+    // GpuDebug "signal-missing": a timeline value that is never reached.
+    VkSemaphore stall = VK_NULL_HANDLE;
     // PresentFrame and Clear can replace the displayed image before the copy completes.
     std::shared_ptr<const VulkanFrameImage> copy_source;
     GLuint gl_memory = 0, gl_pixels = 0, texture = 0, gl_semaphores[2] = {0, 0}, buffer = 0, vertex_array = 0;
@@ -243,6 +255,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
     std::string debug_geometry;
     SharedTarget target;
     QMetaObject::Connection context_cleanup;
+    // The Vulkan/OpenGL handoff stalled once. Keep this session on the CPU preview.
+    bool handoff_broken = false;
     bool unavailable(const std::string& reason) { last_failure = reason; return false; }
     explicit Impl(QWidget* value) : widget(value) {
         value->setProperty("openshot_gpu_presenter", QVariant::fromValue(static_cast<QObject*>(this)));
@@ -264,6 +278,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
                     try { waitPending(); }
                     catch (const std::exception& error) {
                         Logger::Instance()->Log(std::string("GPU presentation composition: ") + error.what(), Logger::LevelWarning);
+                        if (target.stalled) releaseTarget("handoff timeout");
                     }
                 }
                 if (switchContext) {
@@ -285,6 +300,7 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
                 try { waitPending(); }
                 catch (const std::exception& error) {
                     Logger::Instance()->Log(std::string("GPU presentation resize: ") + error.what(), Logger::LevelWarning);
+                    if (target.stalled) releaseTarget("handoff timeout");
                 }
             }, Qt::DirectConnection);
         }
@@ -386,16 +402,48 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             }
         }
     }
+    void waitFence(VkFence fence, const char* operation) {
+        const VkResult result = vkWaitForFences(target.device, 1, &fence, VK_TRUE, handoffTimeoutNs());
+        if (result == VK_TIMEOUT) {
+            target.stalled = true;
+            throw HandoffTimeout(std::string(operation) + ": GPU preview handoff timed out");
+        }
+        check(result, operation);
+    }
+    bool copyStuck() const {
+        return target.copy_pending && vkWaitForFences(target.device, 1, &target.copy_fence, VK_TRUE, 0) != VK_SUCCESS;
+    }
+    // Returns false when submitted work can never retire. Its Vulkan objects
+    // must then stay alive: destroying them while pending is invalid.
+    bool recoverStalledHandoff() {
+        handoff_broken = true;
+        Logger::Instance()->Log("GPU preview handoff timed out; using the CPU preview for the rest of this session",
+                                Logger::LevelWarning);
+        if (copyStuck()) return false;
+        if (!target.pending) return true;
+        // OpenGL never signaled its side. Signal it from Vulkan so the queued
+        // acquire can retire and its resources can be freed.
+        auto* dc = reinterpret_cast<AVHWDeviceContext*>(target.device_ref->data);
+        auto* vk = static_cast<AVVulkanDeviceContext*>(dc->hwctx);
+        VkSubmitInfo signal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        signal.signalSemaphoreCount = 1;
+        signal.pSignalSemaphores = &target.handoff[1];
+        vk->lock_queue(dc, target.family, 0);
+        const VkResult submitted = vkQueueSubmit(target.queue, 1, &signal, VK_NULL_HANDLE);
+        vk->unlock_queue(dc, target.family, 0);
+        return submitted == VK_SUCCESS &&
+            vkWaitForFences(target.device, 1, &target.fence, VK_TRUE, 2000000000ull) == VK_SUCCESS;
+    }
     void waitCopy() {
         if (!target.copy_pending) return;
-        check(vkWaitForFences(target.device, 1, &target.copy_fence, VK_TRUE, UINT64_MAX), "Wait for presentation copy submission");
+        waitFence(target.copy_fence, "Wait for presentation copy submission");
         target.copy_pending = false;
         target.copy_source.reset();
         check(vkResetFences(target.device, 1, &target.copy_fence), "Reset presentation copy fence");
     }
     void waitPending() {
         if (target.pending) {
-            check(vkWaitForFences(target.device, 1, &target.fence, VK_TRUE, UINT64_MAX), "Wait for presentation transfer");
+            waitFence(target.fence, "Wait for presentation transfer");
             target.pending = false;
             check(vkResetFences(target.device, 1, &target.fence), "Reset presentation fence");
         }
@@ -413,14 +461,22 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
                             "context=", target.context.data(), "current=", context,
                             "pending=", target.pending, "copy pending=", target.copy_pending,
                             "thread=", QThread::currentThreadId());
-        if (target.context && context == target.context) {
+        // OpenGL waits for a stuck Vulkan copy, so glFinish would never return.
+        const bool glBlocked = target.device && target.stalled && copyStuck();
+        if (target.context && context == target.context && !glBlocked) {
             // A Vulkan fence covers the buffer handoff, but not all GL/Qt work
             // using the imported objects. Finish that work before freeing the
             // external allocation, especially across resize/redock transitions.
             context->functions()->glFinish();
         }
+        bool abandoned = false;
         if (target.device) {
-            try { waitPending(); } catch (const std::exception&) { vkDeviceWaitIdle(target.device); }
+            if (target.stalled) abandoned = !recoverStalledHandoff();
+            else {
+                try { waitPending(); }
+                catch (const HandoffTimeout&) { abandoned = !recoverStalledHandoff(); }
+                catch (const std::exception&) { vkDeviceWaitIdle(target.device); }
+            }
         }
         if (target.context && context == target.context) {
             auto gl = context->functions();
@@ -434,12 +490,24 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
                 reinterpret_cast<PFNGLDELETESEMAPHORESEXTPROC>(context->getProcAddress("glDeleteSemaphoresEXT"))(2, target.gl_semaphores);
         }
         target.program.reset(); // Qt defers deletion until the context is current.
+        if (abandoned) {
+            // Pending work still references these objects and the queue may be
+            // blocked behind it. Leak them with their device and stop using the GPU.
+            Logger::Instance()->Log("GPU preview handoff could not be recovered; its GPU buffers are kept until exit",
+                                    Logger::LevelWarning);
+            ReportVulkanResult(VK_ERROR_DEVICE_LOST);
+            target.device = VK_NULL_HANDLE;
+            target.device_ref = nullptr;
+            // The pending copy still reads this frame.
+            new std::shared_ptr<const VulkanFrameImage>(std::move(target.copy_source));
+        }
         if (target.device) {
             if (target.fence) vkDestroyFence(target.device, target.fence, nullptr);
             if (target.copy_fence) vkDestroyFence(target.device, target.copy_fence, nullptr);
             if (target.pool) vkDestroyCommandPool(target.device, target.pool, nullptr);
             for (auto semaphore : target.handoff)
                 if (semaphore) vkDestroySemaphore(target.device, semaphore, nullptr);
+            if (target.stall) vkDestroySemaphore(target.device, target.stall, nullptr);
             if (target.pixels) vkDestroyBuffer(target.device, target.pixels, nullptr);
             if (target.memory) vkFreeMemory(target.device, target.memory, nullptr);
             if (target.probe) vkDestroyBuffer(target.device, target.probe, nullptr);
@@ -757,6 +825,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         if (fallback_delivered) return false;
         if (VulkanDeviceLost())
             return unavailable("GPU device lost (driver reset or GPU timeout); the CPU is used for the rest of this session");
+        if (handoff_broken)
+            return unavailable("GPU preview handoff timed out; the CPU preview is used for the rest of this session");
         if (std::chrono::steady_clock::now() < retry_after) return unavailable(paused_reason);
         auto authoritative = frame->GetDeferredImage();
         if (!authoritative) return unavailable("Frame has no deferred GPU surface");
@@ -1023,6 +1093,8 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             } else {
                 // GpuDebug: generate a defined GL error without queuing a signal.
                 if (testMode == "signal-error") gl->glBindBuffer(GL_TEXTURE_2D, 0);
+                // GpuDebug: act like a driver that accepts the signal but never delivers it.
+                else if (testMode == "signal-missing") {}
                 else target.signal_semaphore(target.gl_semaphores[1], 1, &target.gl_pixels, 0, nullptr, nullptr);
                 // Do not queue a Vulkan wait unless OpenGL accepted its signal.
                 // An invalid signal would otherwise leave the fence unsignaled.
@@ -1038,6 +1110,23 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             acquireInfo.pWaitDstStageMask = &waitStage;
             acquireInfo.commandBufferCount = 1;
             acquireInfo.pCommandBuffers = &target.commands[1];
+            const uint64_t neverReached = 1;
+            VkTimelineSemaphoreSubmitInfo stallWait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            if (testMode == "signal-missing") {
+                // Some drivers block inside vkQueueSubmit on an unsignaled binary
+                // semaphore. A timeline wait leaves the fence pending instead.
+                if (!target.stall) {
+                    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+                    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+                    VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+                    check(vkCreateSemaphore(target.device, &create, nullptr, &target.stall), "Create stalled handoff");
+                }
+                stallWait.waitSemaphoreValueCount = 1;
+                stallWait.pWaitSemaphoreValues = &neverReached;
+                acquireInfo.pNext = &stallWait;
+                acquireInfo.waitSemaphoreCount = 1;
+                acquireInfo.pWaitSemaphores = &target.stall;
+            }
             submit(acquireInfo, target.fence);
             target.pending = true;
             stage("acquire submit");
