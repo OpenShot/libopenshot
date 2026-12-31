@@ -139,6 +139,33 @@ struct TemporaryFileGuard {
 
 }
 
+TEST_CASE("Small software previews survive seeking and repeated reader cleanup", "[ffmpegreader][reader-cleanup]")
+{
+    HardwareDecoderSettingsGuard settings;
+    Settings::Instance()->HARDWARE_DECODER = 0;
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+    RenderBackendGuard backend("cpu");
+#endif
+    const auto filename = GENERATE("color-chart-pq.mp4", "color-chart-hlg.mp4", "sintel_trailer-720p.mp4");
+    FFmpegReader reader(std::string(TEST_MEDIA_PATH) + filename);
+    reader.SetMaxDecodeSize(193, 109);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        reader.Open();
+        std::shared_ptr<Frame> retained;
+        for (int n : {1, 4, 2, 7, 1}) {
+            retained = reader.GetFrame(n);
+            REQUIRE(retained->GetImage());
+            CHECK_FALSE(retained->GetImage()->isNull());
+            CHECK(retained->GetImage()->width() <= 196);
+            CHECK(retained->GetImage()->height() <= 112);
+        }
+        const auto color = retained->GetImage()->pixelColor(0, 0);
+        reader.Close();
+        reader.Close();
+        CHECK(retained->GetImage()->pixelColor(0, 0) == color);
+    }
+}
+
 TEST_CASE("Queued reader lifecycle calls recheck state after locking",
           "[libopenshot][ffmpegreader][lifecycle]")
 {

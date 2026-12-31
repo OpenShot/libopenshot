@@ -1166,12 +1166,14 @@ void FFmpegWriter::WriteHeader() {
 
 // Add a frame to the queue waiting to be encoded.
 void FFmpegWriter::WriteMeasuredFrame(ReaderBase* reader, int64_t number) {
+    if (!reader) throw InvalidOptions("Cannot export from a null reader", path);
     gpu_metrics::Scope scope(true);
     gpu_metrics::RecordExportFrame();
     WriteFrame(reader->GetFrame(number));
 }
 
 void FFmpegWriter::WriteFrame(std::shared_ptr<openshot::Frame> frame) {
+	if (!frame) throw InvalidOptions("Cannot write a null frame", path);
 	// Check for open reader (or throw exception)
 	if (!is_open)
 		throw WriterClosed("The FFmpegWriter is closed.  Call Open() before calling this method.", path);
@@ -1189,6 +1191,7 @@ void FFmpegWriter::WriteFrame(std::shared_ptr<openshot::Frame> frame) {
 }
 
 void FFmpegWriter::WriteFrameAt(std::shared_ptr<openshot::Frame> frame, int64_t frame_number) {
+	if (!frame) throw InvalidOptions("Cannot write a null frame", path);
     // Timestamped live capture belongs to the live inspector, not export reports.
     gpu_metrics::Scope capture_scope(false);
 	// Check for open reader (or throw exception)
@@ -1305,7 +1308,8 @@ void FFmpegWriter::WriteTrailer() {
 	 * before you close the CodecContexts open when you wrote the
 	 * header; otherwise write_trailer may try to use memory that
 	 * was freed on av_codec_close() */
-	av_write_trailer(oc);
+	const int trailer_result = av_write_trailer(oc);
+	if (trailer_result < 0) throw ErrorEncodingVideo("Could not finalize output", trailer_result);
 
 	// Mark as 'written'
 	write_trailer = true;
@@ -1315,95 +1319,38 @@ void FFmpegWriter::WriteTrailer() {
 
 // Flush encoders
 void FFmpegWriter::flush_encoders() {
-	if (info.has_audio && audio_codec_ctx && AV_GET_CODEC_TYPE(audio_st) == AVMEDIA_TYPE_AUDIO && AV_GET_CODEC_ATTRIBUTES(audio_st, audio_codec_ctx)->frame_size <= 1)
-		return;
-#if (LIBAVFORMAT_VERSION_MAJOR < 58)
-	// FFmpeg < 4.0
-	if (info.has_video && video_codec_ctx && AV_GET_CODEC_TYPE(video_st) == AVMEDIA_TYPE_VIDEO && (oc->oformat->flags & AVFMT_RAWPICTURE) && AV_FIND_DECODER_CODEC_ID(video_st) == AV_CODEC_ID_RAWVIDEO)
-		return;
+	const bool flush_audio = info.has_audio && audio_codec_ctx && audio_codec_ctx->frame_size > 1;
+	bool flush_video = info.has_video && video_codec_ctx;
+#if LIBAVFORMAT_VERSION_MAJOR < 58
+	flush_video = flush_video && !(oc->oformat->flags & AVFMT_RAWPICTURE);
 #else
-	if (info.has_video && video_codec_ctx && AV_GET_CODEC_TYPE(video_st) == AVMEDIA_TYPE_VIDEO && AV_FIND_DECODER_CODEC_ID(video_st) == AV_CODEC_ID_RAWVIDEO)
-		return;
+	flush_video = flush_video && video_codec_ctx->codec_id != AV_CODEC_ID_RAWVIDEO;
 #endif
-
-	// FLUSH VIDEO ENCODER
-	if (info.has_video) {
+#if IS_FFMPEG_3_2
+	if (flush_video) send_video_frame(nullptr);
+#else
+	if (flush_video) {
 		for (;;) {
-
-			// Increment PTS (in frames and scaled to the codec's timebase)
-			video_timestamp += av_rescale_q(1, av_make_q(info.fps.den, info.fps.num), video_codec_ctx->time_base);
-
-#if IS_FFMPEG_3_2
-			std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
-			AVPacket* pkt = packet_owner.get();
-			if (!pkt) throw OutOfMemory("Could not allocate output packet", path);
-#else
-			AVPacket* pkt;
-			av_init_packet(pkt);
-#endif
-			pkt->data = NULL;
-			pkt->size = 0;
-
-			/* encode the image */
+			AVPacket packet = {};
+			av_init_packet(&packet);
 			int got_packet = 0;
-			int error_code = 0;
-
-#if IS_FFMPEG_3_2
-			// Encode video packet (latest version of FFmpeg)
-			error_code = avcodec_send_frame(video_codec_ctx, NULL);
-			got_packet = 0;
-			while (error_code >= 0) {
-				error_code = avcodec_receive_packet(video_codec_ctx, pkt);
-				if (error_code == AVERROR(EAGAIN)|| error_code == AVERROR_EOF) {
-					got_packet = 0;
-					// Write packet
-					avcodec_flush_buffers(video_codec_ctx);
-					break;
-				}
-				if (pkt->duration <= 0) {
-					pkt->duration = av_rescale_q(1, av_make_q(info.fps.den, info.fps.num), video_codec_ctx->time_base);
-				}
-				av_packet_rescale_ts(pkt, video_codec_ctx->time_base, video_st->time_base);
-				pkt->stream_index = video_st->index;
-				error_code = av_interleaved_write_frame(oc, pkt);
-			}
-#else // IS_FFMPEG_3_2
-
-			// Encode video packet (older than FFmpeg 3.2)
-			error_code = avcodec_encode_video2(video_codec_ctx, pkt, NULL, &got_packet);
-
-#endif // IS_FFMPEG_3_2
-
-			if (error_code < 0) {
-				Logger::Instance()->AppendDebugMethod(
-					"FFmpegWriter::flush_encoders ERROR ["
-						+ av_err2string(error_code) + "]",
-					"error_code", error_code);
-			}
-			if (!got_packet) {
+			const int encoded = avcodec_encode_video2(video_codec_ctx, &packet, nullptr, &got_packet);
+			if (encoded < 0 || !got_packet) {
+				AV_FREE_PACKET(&packet);
+				if (encoded < 0) throw ErrorEncodingVideo("Could not drain encoder", encoded);
 				break;
 			}
-
-			// set the timestamp
-			if (pkt->duration <= 0) {
-				pkt->duration = av_rescale_q(1, av_make_q(info.fps.den, info.fps.num), video_codec_ctx->time_base);
-			}
-			av_packet_rescale_ts(pkt, video_codec_ctx->time_base, video_st->time_base);
-			pkt->stream_index = video_st->index;
-
-			// Write packet
-			error_code = av_interleaved_write_frame(oc, pkt);
-			if (error_code < 0) {
-				Logger::Instance()->AppendDebugMethod(
-					"FFmpegWriter::flush_encoders ERROR ["
-						+ av_err2string(error_code) + "]",
-					"error_code", error_code);
-			}
+			av_packet_rescale_ts(&packet, video_codec_ctx->time_base, video_st->time_base);
+			packet.stream_index = video_st->index;
+			const int written = av_interleaved_write_frame(oc, &packet);
+			AV_FREE_PACKET(&packet);
+			if (written < 0) throw ErrorEncodingVideo("Could not write delayed packet", written);
 		}
 	}
+#endif
 
 	// FLUSH AUDIO ENCODER
-	if (info.has_audio) {
+	if (flush_audio) {
 		for (;;) {
 #if IS_FFMPEG_3_2
 			std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
@@ -2029,7 +1976,9 @@ void FFmpegWriter::open_audio(AVFormatContext *oc, AVStream *st) {
 	initial_audio_input_frame_size = audio_input_frame_size;
 
 	// Allocate array for samples
-	samples = new int16_t[AVCODEC_MAX_AUDIO_FRAME_SIZE];
+	const size_t sample_bytes = size_t(audio_input_frame_size) * info.channels
+		* av_get_bytes_per_sample(audio_codec_ctx->sample_fmt);
+	samples = new int16_t[(sample_bytes + sizeof(int16_t) - 1) / sizeof(int16_t)];
 
 	// Set audio output buffer (used to store the encoded audio)
 	audio_outbuf_size = AVCODEC_MAX_AUDIO_FRAME_SIZE;
@@ -2275,14 +2224,14 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 	ChannelLayout channel_layout_in_frame = LAYOUT_MONO; // default channel layout
 
 	// Create a new array (to hold all float audio samples, for the current queued frames
-	unsigned int all_queued_samples_size = sizeof(float) * AVCODEC_MAX_AUDIO_FRAME_SIZE;
-	float *all_queued_samples = (float *) av_malloc(all_queued_samples_size);
-	int16_t *all_resampled_samples = NULL;
+	int all_queued_samples_size = 0;
+	float *all_queued_samples = nullptr;
+	uint8_t *all_resampled_samples = nullptr;
 	int16_t *final_samples_planar = NULL;
 	int16_t *final_samples = NULL;
 
 	// Get audio sample array
-	float *frame_samples_float = NULL;
+	std::unique_ptr<float[]> frame_samples_float;
 
 	// Get the audio details from this frame
 	if (frame) {
@@ -2292,10 +2241,17 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 		channel_layout_in_frame = frame->ChannelsLayout();
 
 		// Get samples interleaved together (c1 c2 c1 c2 c1 c2)
-		frame_samples_float = frame->GetInterleavedAudioSamples(&samples_in_frame);
+		if (samples_in_frame <= 0 || channels_in_frame <= 0) return;
+		if (sample_rate_in_frame <= 0) throw InvalidOptions("Audio frame has no sample rate", path);
+		frame_samples_float.reset(frame->GetInterleavedAudioSamples(&samples_in_frame));
 	}
 
-	// Calculate total samples
+	// Size interleaved float storage from this frame, including FFmpeg alignment.
+	all_queued_samples_size = frame ? av_samples_get_buffer_size(nullptr, channels_in_frame,
+		samples_in_frame, AV_SAMPLE_FMT_FLT, 0) : sizeof(float);
+	if (all_queued_samples_size < 0) throw InvalidOptions("Audio frame is too large", path);
+	all_queued_samples = static_cast<float*>(av_malloc(all_queued_samples_size));
+	if (!all_queued_samples) throw OutOfMemory("Could not allocate interleaved audio", path);
 	total_frame_samples = samples_in_frame * channels_in_frame;
 
 	// Keep samples as floats, so float codecs (such as AAC) are not limited to
@@ -2304,7 +2260,7 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 		all_queued_samples[frame_position] = frame_samples_float[s];
 
 	// Deallocate float array
-	delete[] frame_samples_float;
+	frame_samples_float.reset();
 
 
 	// Update total samples (since we've combined all queued frames)
@@ -2438,11 +2394,9 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 		remaining_frame_samples = nb_samples * info.channels;
 
 		// Create a new array (to hold all resampled S16 audio samples)
-		all_resampled_samples = (int16_t *) av_malloc(
-			sizeof(int16_t) * nb_samples * info.channels
-			* (av_get_bytes_per_sample(output_sample_fmt) /
-			   av_get_bytes_per_sample(AV_SAMPLE_FMT_S16) )
-		);
+		all_resampled_samples = static_cast<uint8_t*>(av_malloc(
+			size_t(nb_samples) * info.channels * av_get_bytes_per_sample(output_sample_fmt)));
+		if (nb_samples && !all_resampled_samples) throw OutOfMemory("Could not allocate resampled audio", path);
 
 		// Copy audio samples over original samples
 		memcpy(all_resampled_samples, audio_converted->data[0],
@@ -2487,10 +2441,8 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 		if (!is_final)
 			//TODO: Make this more sane
 			memcpy(
-				samples + (audio_input_position
-					* (av_get_bytes_per_sample(output_sample_fmt) /
-					   av_get_bytes_per_sample(AV_SAMPLE_FMT_S16) )
-				),
+				reinterpret_cast<uint8_t*>(samples) + size_t(audio_input_position)
+					* av_get_bytes_per_sample(output_sample_fmt),
 				all_resampled_samples + samples_position,
 				static_cast<size_t>(diff)
 					* av_get_bytes_per_sample(output_sample_fmt)
@@ -2498,7 +2450,7 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 
 		// Increment counters
 		audio_input_position += diff;
-		samples_position += diff * (av_get_bytes_per_sample(output_sample_fmt) / av_get_bytes_per_sample(AV_SAMPLE_FMT_S16));
+		samples_position += diff * av_get_bytes_per_sample(output_sample_fmt);
 		remaining_frame_samples -= diff;
 
 		// Do we have enough samples to proceed?
@@ -2550,21 +2502,18 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 			audio_frame->nb_samples = audio_input_position / info.channels;
 
 			// Create a new array
-			final_samples_planar = (int16_t *) av_malloc(
-				sizeof(int16_t) * audio_frame->nb_samples * info.channels
-				* (av_get_bytes_per_sample(output_sample_fmt) /
-				   av_get_bytes_per_sample(AV_SAMPLE_FMT_S16) )
-			);
+			const size_t planar_input_size = size_t(audio_frame->nb_samples) * info.channels
+				* av_get_bytes_per_sample(output_sample_fmt);
+			final_samples_planar = (int16_t *) av_malloc(planar_input_size);
+			if (!final_samples_planar) throw OutOfMemory("Could not allocate audio frame", path);
 
 			// Copy audio into buffer for frame
-			memcpy(final_samples_planar, samples,
-				   static_cast<size_t>(audio_frame->nb_samples)
-					   * info.channels
-					   * av_get_bytes_per_sample(output_sample_fmt));
+			memcpy(final_samples_planar, samples, planar_input_size);
 
 			// Fill input frame with sample data
-			avcodec_fill_audio_frame(audio_frame, info.channels, output_sample_fmt,
-				(uint8_t *) final_samples_planar, audio_encoder_buffer_size, 0);
+			if (avcodec_fill_audio_frame(audio_frame, info.channels, output_sample_fmt,
+					(uint8_t *) final_samples_planar, int(planar_input_size), 1) < 0)
+				throw ErrorEncodingAudio("Could not prepare audio frame", audio_timestamp);
 
 			// Create output frame (and allocate arrays)
 			frame_final->nb_samples = frame_nb_samples;
@@ -2600,7 +2549,6 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 			// deallocate AVFrame
 			av_freep(&(audio_frame->data[0]));
 			AV_FREE_FRAME(&audio_frame);
-			all_queued_samples = NULL; // this array cleared with above call
 
 			Logger::Instance()->AppendDebugMethod(
 				"FFmpegWriter::write_audio_packets (Successfully completed 2nd resampling for Planar formats)",
@@ -2609,15 +2557,13 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 		} else {
 			// Create a new array
 			const auto buf_size = static_cast<size_t>(audio_input_position)
-				* (av_get_bytes_per_sample(audio_codec_ctx->sample_fmt) /
-				   av_get_bytes_per_sample(AV_SAMPLE_FMT_S16)
-				);
+				* av_get_bytes_per_sample(audio_codec_ctx->sample_fmt);
 			final_samples = reinterpret_cast<int16_t*>(
-					av_malloc(sizeof(int16_t) * buf_size));
+					av_malloc(buf_size));
+			if (!final_samples) throw OutOfMemory("Could not allocate audio frame", path);
 
 			// Copy audio into buffer for frame
-			memcpy(final_samples, samples,
-				audio_input_position * av_get_bytes_per_sample(audio_codec_ctx->sample_fmt));
+			memcpy(final_samples, samples, buf_size);
 
 			// Init the nb_samples property
 			frame_final->nb_samples = frame_nb_samples;
@@ -2635,9 +2581,10 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 #else
 			int nb_channels = audio_codec_ctx->channels;
 #endif
-			avcodec_fill_audio_frame(frame_final, nb_channels,
-				audio_codec_ctx->sample_fmt, (uint8_t *) final_samples,
-				audio_encoder_buffer_size, 0);
+			if (avcodec_fill_audio_frame(frame_final, nb_channels,
+					audio_codec_ctx->sample_fmt, (uint8_t *) final_samples,
+					int(buf_size), 1) < 0)
+				throw ErrorEncodingAudio("Could not prepare audio frame", audio_timestamp);
 		}
 
 		// Set the AVFrame's PTS
@@ -3042,6 +2989,43 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 	add_avframe(frame, new_frame);
 }
 
+#if IS_FFMPEG_3_2
+void FFmpegWriter::drain_video_packets() {
+	std::unique_ptr<AVPacket, PacketDeleter> packet(av_packet_alloc());
+	if (!packet) throw OutOfMemory("Could not allocate output packet", path);
+	while (true) {
+		const int received = avcodec_receive_packet(video_codec_ctx, packet.get());
+		if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return;
+		if (received < 0) throw ErrorEncodingVideo("Could not receive encoded packet", received);
+		if (packet->duration <= 0)
+			packet->duration = av_rescale_q(1, av_make_q(info.fps.den, info.fps.num), video_codec_ctx->time_base);
+		av_packet_rescale_ts(packet.get(), video_codec_ctx->time_base, video_st->time_base);
+		packet->stream_index = video_st->index;
+		const int written = av_interleaved_write_frame(oc, packet.get());
+		if (written < 0) throw ErrorEncodingVideo("Could not write encoded packet", written);
+		av_packet_unref(packet.get());
+	}
+}
+
+void FFmpegWriter::send_video_frame(AVFrame* frame) {
+	int sent = avcodec_send_frame(video_codec_ctx, frame);
+	if (sent == AVERROR(EAGAIN)) {
+		drain_video_packets();
+		sent = avcodec_send_frame(video_codec_ctx, frame);
+	}
+	if (sent == AVERROR_EOF && !frame) return;
+	if (sent < 0) throw ErrorEncodingVideo("Could not submit video frame", sent);
+	if (frame) {
+#if USE_HW_ACCEL
+		gpu_metrics::Record(hw_en_on && hw_en_supported ? gpu_metrics::EncodeGpu : gpu_metrics::EncodeCpu);
+#else
+		gpu_metrics::Record(gpu_metrics::EncodeCpu);
+#endif
+	}
+	drain_video_packets();
+}
+#endif
+
 // write video frame
 bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *frame_final) {
 #if (LIBAVFORMAT_VERSION_MAJOR >= 58)
@@ -3094,17 +3078,12 @@ bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *fra
 	} else
 	{
 
-#if IS_FFMPEG_3_2
-		std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
-		AVPacket* pkt = packet_owner.get();
-		if (!pkt) throw OutOfMemory("Could not allocate output packet", path);
-#else
-		AVPacket* pkt;
+#if !IS_FFMPEG_3_2
+		AVPacket legacy_packet = {};
+		AVPacket* pkt = &legacy_packet;
 		av_init_packet(pkt);
-#endif
-		pkt->data = NULL;
-		pkt->size = 0;
 		pkt->pts = pkt->dts = AV_NOPTS_VALUE;
+#endif
 
 		// Assign the initial AVFrame PTS from the frame counter
 		frame_final->pts = video_timestamp;
@@ -3135,53 +3114,22 @@ bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *fra
 		int got_packet_ptr = 0;
 		int error_code = 0;
 #if IS_FFMPEG_3_2
-		// Write video packet
-		int ret;
-
-	#if USE_HW_ACCEL
-		if (hw_en_on && hw_en_supported) {
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-			ret = avcodec_send_frame(video_codec_ctx, frame_final->hw_frames_ctx ? frame_final : hw_frame);
-#else
-			ret = avcodec_send_frame(video_codec_ctx, hw_frame);
-#endif
-		} else
-	#endif // USE_HW_ACCEL
-		{
-			ret = avcodec_send_frame(video_codec_ctx, frame_final);
-		}
-        if (ret >= 0) {
+		try {
 #if USE_HW_ACCEL
-            gpu_metrics::Record(hw_en_on && hw_en_supported ? gpu_metrics::EncodeGpu : gpu_metrics::EncodeCpu);
+			if (hw_en_on && hw_en_supported)
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+				send_video_frame(frame_final->hw_frames_ctx ? frame_final : hw_frame);
 #else
-            gpu_metrics::Record(gpu_metrics::EncodeCpu);
+				send_video_frame(hw_frame);
 #endif
-        }
-		error_code = ret;
-		if (ret < 0 ) {
-			Logger::Instance()->AppendDebugMethod(
-				"FFmpegWriter::write_video_packet (Frame not sent)");
-			if (ret == AVERROR(EAGAIN) ) {
-				std::clog << "Frame EAGAIN\n";
-			}
-			if (ret == AVERROR_EOF ) {
-				std::clog << "Frame AVERROR_EOF\n";
-			}
-			avcodec_send_frame(video_codec_ctx, NULL);
-		}
-		else {
-			while (ret >= 0) {
-				ret = avcodec_receive_packet(video_codec_ctx, pkt);
-
-				if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-					got_packet_ptr = 0;
-					break;
-				}
-				if (ret == 0) {
-					got_packet_ptr = 1;
-					break;
-				}
-			}
+			else
+#endif
+				send_video_frame(frame_final);
+		} catch (...) {
+#if USE_HW_ACCEL
+			av_frame_free(&hw_frame);
+#endif
+			throw;
 		}
 #else
 		// Write video packet (older than FFmpeg 3.2)
@@ -3198,6 +3146,7 @@ bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *fra
 		}
 #endif // IS_FFMPEG_3_2
 
+#if !IS_FFMPEG_3_2
 		/* if zero size, it means the image was buffered */
 		if (error_code == 0 && got_packet_ptr) {
 			// set the timestamp
@@ -3220,6 +3169,7 @@ bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *fra
 
 		// Deallocate packet
 		AV_FREE_PACKET(pkt);
+#endif
 #if USE_HW_ACCEL
 		if (hw_en_on && hw_en_supported) {
 			if (hw_frame) {

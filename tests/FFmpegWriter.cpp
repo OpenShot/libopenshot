@@ -47,6 +47,100 @@ AVStream* first_video_stream(AVFormatContext* format_context)
 }
 }
 
+TEST_CASE("Invalid frame arguments preserve an open writer", "[ffmpegwriter][invalid-frames]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("valid.avi").toStdString();
+    FFmpegWriter writer(output);
+    writer.SetVideoOptions(true, "rawvideo", Fraction(24, 1), 64, 64,
+                           Fraction(1, 1), false, false, 100000);
+    writer.Open();
+    CHECK_THROWS(writer.WriteFrame(std::shared_ptr<Frame>()));
+    CHECK_THROWS(writer.WriteFrameAt(std::shared_ptr<Frame>(), 1));
+    CHECK_THROWS(writer.WriteMeasuredFrame(nullptr, 1));
+    CHECK(writer.IsOpen());
+    writer.WriteFrame(std::make_shared<Frame>(1, 64, 64, "red"));
+    writer.Close();
+}
+
+TEST_CASE("PCM export sizes buffers for sample width and large channel blocks", "[ffmpegwriter][pcm-buffers]")
+{
+    const auto codec = GENERATE("pcm_s16le", "pcm_u8", "pcm_f64le");
+    const int channels = GENERATE(1, 8);
+    if (!avcodec_find_encoder_by_name(codec)) return;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("pcm.wav").toStdString();
+    const auto layout = channels == 1 ? LAYOUT_MONO : LAYOUT_7POINT1;
+    FFmpegWriter writer(output);
+    writer.SetAudioOptions(true, codec, 48000, channels, layout, 768000);
+    writer.Open();
+    for (int n = 1; n <= 2; ++n) {
+        auto frame = std::make_shared<Frame>(n, 1, 1, "black", 48000, channels);
+        frame->SampleRate(48000);
+        frame->ChannelsLayout(layout);
+        const std::vector<float> data(48000, n == 1 ? 0.25f : -0.25f);
+        for (int channel = 0; channel < channels; ++channel)
+            frame->AddAudio(true, channel, 0, data.data(), data.size(), 1.0);
+        writer.WriteFrame(frame);
+    }
+    writer.Close();
+    FFmpegReader reader(output);
+    reader.Open();
+    CHECK(reader.info.channels == channels);
+    CHECK(reader.info.duration == Approx(2.0).margin(0.01));
+    for (int n : {1, 36}) {
+        const auto frame = reader.GetFrame(n);
+        REQUIRE(frame->GetAudioSamplesCount() > 100);
+        CHECK(frame->GetAudioSamples(0)[100] == Approx(n == 1 ? 0.25 : -0.25).margin(0.01));
+    }
+    reader.Close();
+}
+
+TEST_CASE("Finalizing one stream also drains the other stream", "[ffmpegwriter][drain]")
+{
+    const bool raw_video = GENERATE(false, true);
+    const char* video_codec = raw_video ? "rawvideo" : "mpeg4";
+    const char* audio_codec = raw_video ? "aac" : "pcm_s16le";
+    if (!avcodec_find_encoder_by_name(audio_codec)) return;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("drain.avi").toStdString();
+    FFmpegWriter writer(output);
+    writer.SetVideoOptions(true, video_codec, Fraction(24, 1), 64, 64,
+                           Fraction(1, 1), false, false, 100000);
+    writer.SetAudioOptions(true, audio_codec, 48000, 2, LAYOUT_STEREO, 128000);
+    writer.PrepareStreams();
+    if (!raw_video) {
+        writer.SetOption(VIDEO_STREAM, "allow_b_frames", "true");
+        writer.SetOption(VIDEO_STREAM, "max_b_frames", "2");
+    }
+    writer.Open();
+    for (int n = 1; n <= 12; ++n) {
+        auto frame = std::make_shared<Frame>(n, 64, 64, "red", 2000, 2);
+        frame->SampleRate(48000);
+        frame->ChannelsLayout(LAYOUT_STEREO);
+        frame->AddAudioSilence(2000);
+        writer.WriteFrame(frame);
+    }
+    writer.Close();
+    AVFormatContext* input = nullptr;
+    REQUIRE(avformat_open_input(&input, output.c_str(), nullptr, nullptr) == 0);
+    REQUIRE(avformat_find_stream_info(input, nullptr) >= 0);
+    int video_packets = 0, audio_packets = 0;
+    AVPacket packet = {};
+    while (av_read_frame(input, &packet) >= 0) {
+        const auto type = input->streams[packet.stream_index]->codecpar->codec_type;
+        video_packets += type == AVMEDIA_TYPE_VIDEO;
+        audio_packets += type == AVMEDIA_TYPE_AUDIO;
+        av_packet_unref(&packet);
+    }
+    avformat_close_input(&input);
+    CHECK(video_packets == 12);
+    if (raw_video) CHECK(audio_packets * 1024 >= 24000);
+}
+
 TEST_CASE("Writer failure rolls back open state and destruction finalizes output", "[ffmpegwriter][lifecycle]")
 {
     QTemporaryDir directory;

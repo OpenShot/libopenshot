@@ -209,6 +209,11 @@ namespace openshot {
 		/// write all queued frames' audio to the video file
 		void write_audio_packets(bool is_final, std::shared_ptr<openshot::Frame> frame);
 
+#if IS_FFMPEG_3_2
+		void drain_video_packets();
+		void send_video_frame(AVFrame* frame);
+#endif
+
 		/// write video frame
 		bool write_video_packet(std::shared_ptr<openshot::Frame> frame, AVFrame *frame_final);
 
