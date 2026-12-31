@@ -1551,6 +1551,7 @@ void FFmpegWriter::Close() {
 	AV_FREE_FRAME(&persistent_dst_frame);
 	av_freep(&persistent_dst_buffer);
 	persistent_dst_size = 0;
+	std::vector<uint8_t>().swap(padded_src_pixels);
 	last_frame.reset();
 
 	if (!(oc->oformat->flags & AVFMT_NOFILE) && oc->pb) {
@@ -2869,6 +2870,15 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 	persistent_src_frame->data[0] = const_cast<uint8_t*>(
 		reinterpret_cast<const uint8_t*>(image->constBits())
 	);
+	if (src_w != info.width || src_h != info.height) {
+		// libswscale's horizontal scaler can read a pixel past the last row.
+		// A QImage has no tail padding, so scale from a padded copy.
+		const size_t source_bytes = size_t(image->bytesPerLine()) * src_h;
+		padded_src_pixels.resize(source_bytes + MY_INPUT_BUFFER_PADDING_SIZE);
+		memcpy(padded_src_pixels.data(), image->constBits(), source_bytes);
+		memset(padded_src_pixels.data() + source_bytes, 0, MY_INPUT_BUFFER_PADDING_SIZE);
+		persistent_src_frame->data[0] = padded_src_pixels.data();
+	}
 
 	// Prepare persistent_dst_frame + buffer on first use
 	if (!persistent_dst_frame) {

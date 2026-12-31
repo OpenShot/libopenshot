@@ -16,6 +16,8 @@
 #ifndef OPENSHOT_FFMPEG_WRITER_H
 #define OPENSHOT_FFMPEG_WRITER_H
 
+#include <vector>
+
 #include "ReaderBase.h"
 #include "WriterBase.h"
 
@@ -149,6 +151,7 @@ namespace openshot {
 		AVFrame *persistent_src_frame = nullptr;
 		AVFrame *persistent_dst_frame = nullptr;
 		uint8_t *persistent_dst_buffer = nullptr;
+		std::vector<uint8_t> padded_src_pixels; ///< Source copy with tail padding, used only when scaling
 		int persistent_dst_size = 0;
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 		bool gpu_export_failed = false; ///< Encode remaining frames from CPU pixels

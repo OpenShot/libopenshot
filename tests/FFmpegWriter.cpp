@@ -64,6 +64,36 @@ TEST_CASE("Invalid frame arguments preserve an open writer", "[ffmpegwriter][inv
     writer.Close();
 }
 
+TEST_CASE("Software export converts odd source sizes within its buffers", "[ffmpegwriter][odd-sizes]")
+{
+    // Row strides that are not a multiple of the scaler's vector width, with
+    // and without scaling, for planar and packed encoder formats.
+    const auto source = GENERATE(QSize(318, 18), QSize(317, 19), QSize(63, 5));
+    const char* codec = GENERATE("mpeg4", "rawvideo");
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("odd.avi").toStdString();
+    FFmpegWriter writer(output);
+    writer.SetVideoOptions(true, codec, Fraction(24, 1), 318, 18,
+                           Fraction(1, 1), false, false, 100000);
+    writer.Open();
+    for (int n = 1; n <= 12; ++n)
+        writer.WriteFrame(std::make_shared<Frame>(n, source.width(), source.height(), "#336699"));
+    writer.Close();
+    FFmpegReader reader(output);
+    reader.Open();
+    CHECK(reader.info.width == 318);
+    CHECK(reader.info.height == 18);
+    const auto image = reader.GetFrame(6)->GetImage();
+    REQUIRE(image);
+    const auto last = image->pixelColor(image->width() - 1, image->height() - 1);
+    CAPTURE(codec, source.width(), source.height(), image->width(), image->height(), reader.info.pixel_format,
+            image->pixelColor(0, 0).name().toStdString(), last.name().toStdString());
+    CHECK(last.red() == Approx(0x33).margin(12));
+    CHECK(last.blue() == Approx(0x99).margin(12));
+    reader.Close();
+}
+
 TEST_CASE("PCM export sizes buffers for sample width and large channel blocks", "[ffmpegwriter][pcm-buffers]")
 {
     const auto codec = GENERATE("pcm_s16le", "pcm_u8", "pcm_f64le");
