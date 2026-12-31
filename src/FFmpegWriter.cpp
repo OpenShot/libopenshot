@@ -47,6 +47,14 @@
 
 using namespace openshot;
 
+#if IS_FFMPEG_3_2
+namespace {
+struct PacketDeleter {
+    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+};
+}
+#endif
+
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 namespace {
 bool IsVulkanEncoder(const std::string& name) {
@@ -1108,7 +1116,10 @@ void FFmpegWriter::WriteHeader() {
 			throw InvalidFile("Could not open or write file.", path);
 	}
 
-	// Force the output filename (which doesn't always happen for some reason)
+	// Replace the filename allocated by avformat_alloc_output_context2.
+#if LIBAVFORMAT_VERSION_MAJOR >= 58
+	av_freep(&oc->url);
+#endif
 	AV_SET_FILENAME(oc, path.c_str());
 
 	// Add general metadata (if any)
@@ -1309,7 +1320,9 @@ void FFmpegWriter::flush_encoders() {
 			video_timestamp += av_rescale_q(1, av_make_q(info.fps.den, info.fps.num), video_codec_ctx->time_base);
 
 #if IS_FFMPEG_3_2
-			AVPacket* pkt = av_packet_alloc();
+			std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
+			AVPacket* pkt = packet_owner.get();
+			if (!pkt) throw OutOfMemory("Could not allocate output packet", path);
 #else
 			AVPacket* pkt;
 			av_init_packet(pkt);
@@ -1379,7 +1392,9 @@ void FFmpegWriter::flush_encoders() {
 	if (info.has_audio) {
 		for (;;) {
 #if IS_FFMPEG_3_2
-			AVPacket* pkt = av_packet_alloc();
+			std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
+			AVPacket* pkt = packet_owner.get();
+			if (!pkt) throw OutOfMemory("Could not allocate output packet", path);
 #else
 			AVPacket* pkt;
 			av_init_packet(pkt);
@@ -1393,7 +1408,6 @@ void FFmpegWriter::flush_encoders() {
 			int got_packet = 0;
 #if IS_FFMPEG_3_2
 			if (!audio_codec_ctx->codec || !(audio_codec_ctx->codec->capabilities & AV_CODEC_CAP_DELAY)) {
-				av_packet_free(&pkt);
 				break;
 			}
 			error_code = avcodec_send_frame(audio_codec_ctx, NULL);
@@ -1442,7 +1456,6 @@ void FFmpegWriter::flush_encoders() {
 				// Flushing emits already-submitted samples; do not advance the input clock.
 				AV_FREE_PACKET(pkt);
 			}
-			av_packet_free(&pkt);
 			break;
 #else
 			error_code = avcodec_encode_audio2(audio_codec_ctx, pkt, NULL, &got_packet);
@@ -1541,6 +1554,7 @@ void FFmpegWriter::close_audio(AVFormatContext *oc, AVStream *st)
 
 // Close the writer
 void FFmpegWriter::Close() {
+	if (!oc) return;
 	// Write trailer (if needed). A failed header leaves nothing to finish.
 	if (write_header && !write_trailer)
 		WriteTrailer();
@@ -1556,10 +1570,17 @@ void FFmpegWriter::Close() {
 #endif
 
 	// Remove single software scaler
-	if (img_convert_ctx)
+	if (img_convert_ctx) {
 		sws_freeContext(img_convert_ctx);
+		img_convert_ctx = nullptr;
+	}
+	AV_FREE_FRAME(&persistent_src_frame);
+	AV_FREE_FRAME(&persistent_dst_frame);
+	av_freep(&persistent_dst_buffer);
+	persistent_dst_size = 0;
+	last_frame.reset();
 
-	if (!(oc->oformat->flags & AVFMT_NOFILE)) {
+	if (!(oc->oformat->flags & AVFMT_NOFILE) && oc->pb) {
 		/* close the output file */
 		avio_close(oc->pb);
 	}
@@ -1571,6 +1592,8 @@ void FFmpegWriter::Close() {
 	// Free the context which frees the streams too
 	avformat_free_context(oc);
 	oc = NULL;
+	video_st = nullptr;
+	audio_st = nullptr;
 
 	// Close writer
 	is_open = false;
@@ -2594,7 +2617,9 @@ void FFmpegWriter::write_audio_packets(bool is_final, std::shared_ptr<openshot::
 
 		// Init the packet
 #if IS_FFMPEG_3_2
-		AVPacket* pkt = av_packet_alloc();
+		std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
+		AVPacket* pkt = packet_owner.get();
+		if (!pkt) throw OutOfMemory("Could not allocate output packet", path);
 #else
 		AVPacket* pkt;
 		av_init_packet(pkt);
@@ -3042,7 +3067,9 @@ bool FFmpegWriter::write_video_packet(std::shared_ptr<Frame> frame, AVFrame *fra
 	{
 
 #if IS_FFMPEG_3_2
-		AVPacket* pkt = av_packet_alloc();
+		std::unique_ptr<AVPacket, PacketDeleter> packet_owner(av_packet_alloc());
+		AVPacket* pkt = packet_owner.get();
+		if (!pkt) throw OutOfMemory("Could not allocate output packet", path);
 #else
 		AVPacket* pkt;
 		av_init_packet(pkt);

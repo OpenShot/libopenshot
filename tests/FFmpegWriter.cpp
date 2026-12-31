@@ -46,6 +46,31 @@ AVStream* first_video_stream(AVFormatContext* format_context)
 }
 }
 
+TEST_CASE("Writer close releases conversion storage and can be repeated", "[ffmpegwriter][cleanup]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto codec = GENERATE("rawvideo", "mpeg4");
+    for (int pass = 0; pass < 3; ++pass) {
+        const auto path = directory.filePath(QString("cleanup-%1.avi").arg(pass)).toStdString();
+        FFmpegWriter writer(path);
+        writer.SetVideoOptions(true, codec, Fraction(24, 1), 318, 180,
+                               Fraction(1, 1), false, false, 1000000);
+        writer.Open();
+        writer.WriteFrame(std::make_shared<Frame>(1, 318, 180, "red"));
+        writer.Close();
+        REQUIRE_FALSE(writer.IsOpen());
+        REQUIRE_NOTHROW(writer.Close());
+        FFmpegReader reader(path);
+        reader.Open();
+        CHECK(reader.GetFrame(1)->GetImage()->pixelColor(317, 179).red() > 240);
+        reader.Close();
+    }
+    FFmpegWriter unopened(directory.filePath("unopened.avi").toStdString());
+    REQUIRE_NOTHROW(unopened.Close());
+    REQUIRE_NOTHROW(unopened.Close());
+}
+
 TEST_CASE("Writer accepts changing input dimensions and row strides",
           "[libopenshot][ffmpegwriter][dimensions]")
 {
