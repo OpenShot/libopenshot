@@ -495,6 +495,39 @@ void FFmpegWriter::SetOption(StreamType stream, std::string name, std::string va
 			// Buffer size
 			convert >> c->rc_buffer_size;
 
+		else if (stream == VIDEO_STREAM &&
+		         info.vcodec == "h264_nvenc" &&
+		         (name == "qp" || name == "cqp")) {
+
+			// Explicit constant-QP rate control for NVIDIA H.264.
+			int qp = 0;
+			if (value.empty())
+				throw InvalidOptions("NVENC H.264 QP must be an integer.", path);
+			for (char digit : value) {
+				if (digit < '0' || digit > '9')
+					throw InvalidOptions("NVENC H.264 QP must be an integer.", path);
+				qp = qp * 10 + (digit - '0');
+				if (qp > 51)
+					throw InvalidOptions("NVENC H.264 QP must be between 0 and 51.", path);
+			}
+
+			// Select constant-QP mode and set the requested quality.
+			if (av_opt_set(c->priv_data, "rc", "constqp", 0) < 0 ||
+			    av_opt_set_int(c->priv_data, "qp", qp, 0) < 0)
+				throw InvalidOptions("Could not configure NVENC constant-QP encoding.",
+				                     path);
+
+			// Remove bitrate-based rate-control constraints.
+			c->bit_rate = 0;
+			c->rc_min_rate = 0;
+			c->rc_max_rate = 0;
+			c->rc_buffer_size = 0;
+
+			// Remove quantizer bounds inherited from stream setup.
+			c->qmin = -1;
+			c->qmax = -1;
+		}
+
 		else if (name == "cqp") {
 			// encode quality and special settings like lossless
 #if USE_HW_ACCEL

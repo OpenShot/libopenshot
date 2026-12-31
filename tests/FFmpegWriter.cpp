@@ -44,6 +44,111 @@ AVStream* first_video_stream(AVFormatContext* format_context)
 	}
 	return nullptr;
 }
+#if USE_HW_ACCEL && (defined(__linux__) || defined(_WIN32))
+
+bool nvenc_session_available()
+{
+    const char* codec = "h264_nvenc";
+
+    if (!FFmpegWriter::IsValidCodec(codec)) {
+        WARN("Skipping NVENC test: encoder not compiled");
+        return false;
+    }
+
+    AVBufferRef* device = nullptr;
+    const int device_result = av_hwdevice_ctx_create(
+        &device, AV_HWDEVICE_TYPE_CUDA,
+        nullptr, nullptr, 0);
+
+    av_buffer_unref(&device);
+
+    if (device_result < 0) {
+        WARN("Skipping NVENC test: CUDA device unavailable");
+        return false;
+    }
+
+    const AVCodec* encoder =
+        avcodec_find_encoder_by_name(codec);
+
+    REQUIRE(encoder != nullptr);
+
+    AVCodecContext* probe =
+        avcodec_alloc_context3(encoder);
+
+    REQUIRE(probe != nullptr);
+
+    probe->width = 320;
+    probe->height = 240;
+    probe->time_base = AVRational{1, 24};
+    probe->pix_fmt = AV_PIX_FMT_NV12;
+    probe->bit_rate = 1000000;
+
+    const int result =
+        avcodec_open2(probe, encoder, nullptr);
+
+    avcodec_free_context(&probe);
+
+    if (result < 0) {
+        WARN("Skipping NVENC test: encoding session unavailable"
+             << " (FFmpeg error " << result << ")");
+        return false;
+    }
+
+    return true;
+}
+
+std::streamoff encode_nvenc_constqp(
+    const std::string& path,
+    const std::string& option,
+    int qp)
+{
+    FFmpegWriter writer(path);
+
+    writer.SetVideoOptions(
+        true, "h264_nvenc",
+        Fraction(24, 1), 320, 240,
+        Fraction(1, 1), false, false, 1000000);
+
+    writer.PrepareStreams();
+
+    writer.SetOption(
+        VIDEO_STREAM, option, std::to_string(qp));
+
+    writer.Open();
+
+    // Generate identical, deterministic test content
+    // for every quality setting.
+    for (int number = 1; number <= 24; ++number) {
+        auto frame = std::make_shared<Frame>(
+            number, 320, 240, "red");
+
+        auto image = frame->GetImage();
+
+        for (int y = 0; y < 240; ++y) {
+            for (int x = 0; x < 320; ++x) {
+                const int r = (x * 7 + y * 3 + number * 5) % 256;
+                const int g = (x * 3 + y * 11 + number * 7) % 256;
+                const int b = (x * 13 + y * 5 + number * 3) % 256;
+
+                image->setPixelColor(x, y, QColor(r, g, b));
+            }
+        }
+
+        writer.WriteFrame(frame);
+    }
+
+    writer.Close();
+
+    std::ifstream in(
+        path, std::ios::binary | std::ios::ate);
+
+    REQUIRE(in.is_open());
+
+    return in.tellg();
+}
+#endif
+
+
 }
 
 TEST_CASE("Writer accepts changing input dimensions and row strides",
@@ -154,6 +259,139 @@ TEST_CASE("Hardware encoder uploads preserve surface format",
 	WARN("Skipping hardware encoder test: hardware encoding not enabled on this platform");
 #endif
 }
+
+TEST_CASE("NVENC H264 rejects invalid constant QP values",
+          "[libopenshot][ffmpegwriter][hardware][nvenc][constqp]")
+{
+#if USE_HW_ACCEL && (defined(__linux__) || defined(_WIN32))
+
+    if (!nvenc_session_available())
+        return;
+
+    const auto option = GENERATE("qp", "cqp");
+
+    const auto value = GENERATE(
+        "-1",
+        "52",
+        "100",
+        "20abc",
+        " 20",
+        "+20",
+        "20.5",
+        "abc",
+        "",
+        "999999999999999999999");
+
+    CAPTURE(option, value);
+
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+
+    FFmpegWriter writer(
+        directory.filePath("invalid.mp4").toStdString());
+
+    writer.SetVideoOptions(
+        true, "h264_nvenc",
+        Fraction(24, 1), 320, 240,
+        Fraction(1, 1), false, false, 1000000);
+
+    writer.PrepareStreams();
+
+    REQUIRE_THROWS_AS(
+        writer.SetOption(VIDEO_STREAM, option, value),
+        InvalidOptions);
+
+#else
+    WARN("Skipping NVENC test: unsupported platform");
+#endif
+}
+
+TEST_CASE("NVENC H264 constant QP boundaries encode successfully",
+          "[libopenshot][ffmpegwriter][hardware][nvenc][constqp]")
+{
+#if USE_HW_ACCEL && (defined(__linux__) || defined(_WIN32))
+
+    if (!nvenc_session_available())
+        return;
+
+    const auto option = GENERATE("qp", "cqp");
+    const int qp = GENERATE(0, 20, 51);
+
+    CAPTURE(option, qp);
+
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+
+    const std::string path =
+        directory.filePath("constqp.mp4").toStdString();
+
+    const auto size =
+        encode_nvenc_constqp(path, option, qp);
+
+    REQUIRE(size > 0);
+
+    FFmpegReader reader(path);
+    reader.Open();
+
+    CHECK(reader.info.has_video);
+    CHECK(reader.info.video_length == 24);
+    CHECK(reader.info.fps.num == 24);
+    CHECK(reader.info.fps.den == 1);
+
+    for (int number : {1, 12, 24}) {
+        auto frame = reader.GetFrame(number);
+
+        REQUIRE(frame != nullptr);
+        CHECK(frame->GetWidth() == 320);
+        CHECK(frame->GetHeight() == 240);
+    }
+
+    reader.Close();
+
+#else
+    WARN("Skipping NVENC test: unsupported platform");
+#endif
+}
+
+TEST_CASE("NVENC H264 constant QP controls encoded file size",
+          "[libopenshot][ffmpegwriter][hardware][nvenc][constqp][filesize]")
+{
+#if USE_HW_ACCEL && (defined(__linux__) || defined(_WIN32))
+
+    if (!nvenc_session_available())
+        return;
+
+    const auto option = GENERATE("qp", "cqp");
+
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+
+    const auto size20 = encode_nvenc_constqp(
+        directory.filePath("qp20.mp4").toStdString(),
+        option, 20);
+
+    const auto size30 = encode_nvenc_constqp(
+        directory.filePath("qp30.mp4").toStdString(),
+        option, 30);
+
+    const auto size40 = encode_nvenc_constqp(
+        directory.filePath("qp40.mp4").toStdString(),
+        option, 40);
+
+    CAPTURE(option, size20, size30, size40);
+
+    REQUIRE(size20 > 0);
+    REQUIRE(size30 > 0);
+    REQUIRE(size40 > 0);
+
+    CHECK(size20 > size30);
+    CHECK(size30 > size40);
+
+#else
+    WARN("Skipping NVENC test: unsupported platform");
+#endif
+}
+
 
 TEST_CASE("Raw video export preserves all color planes and frame ownership",
           "[libopenshot][ffmpegwriter][rawvideo]")
