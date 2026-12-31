@@ -14,6 +14,7 @@
 #include <memory>
 #include <fstream>
 #include <QTemporaryDir>
+#include <QDir>
 #include <QPainter>
 
 #include "openshot_catch.h"
@@ -44,6 +45,85 @@ AVStream* first_video_stream(AVFormatContext* format_context)
 	}
 	return nullptr;
 }
+}
+
+TEST_CASE("Writer failure rolls back open state and destruction finalizes output", "[ffmpegwriter][lifecycle]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto missing = directory.filePath("missing/output.avi").toStdString();
+    FFmpegWriter failed(missing);
+    failed.SetVideoOptions(true, "rawvideo", Fraction(24, 1), 64, 64,
+                           Fraction(1, 1), false, false, 100000);
+    REQUIRE_THROWS(failed.Open());
+    CHECK_FALSE(failed.IsOpen());
+    REQUIRE_NOTHROW(failed.Close());
+    REQUIRE_NOTHROW(failed.Close());
+    REQUIRE(QDir().mkpath(directory.filePath("missing")));
+    REQUIRE_NOTHROW(failed.Open());
+    CHECK(failed.IsOpen());
+    CHECK(failed.info.vcodec == "rawvideo");
+    failed.WriteFrame(std::make_shared<Frame>(1, 64, 64, "blue"));
+    failed.Close();
+
+    const auto output = directory.filePath("abandoned.avi").toStdString();
+    const auto aborted_export = [&] {
+        FFmpegWriter writer(output);
+        writer.SetVideoOptions(true, "rawvideo", Fraction(24, 1), 64, 64,
+                               Fraction(1, 1), false, false, 100000);
+        writer.Open();
+        writer.WriteFrame(std::make_shared<Frame>(1, 64, 64, "red"));
+        throw std::runtime_error("export interrupted");
+    };
+    REQUIRE_THROWS_WITH(aborted_export(), "export interrupted");
+    FFmpegReader reader(output);
+    REQUIRE_NOTHROW(reader.Open());
+    CHECK(reader.GetFrame(1)->GetImage()->pixelColor(32, 32).red() > 240);
+    reader.Close();
+}
+
+TEST_CASE("Partial audio initialization is released before retry", "[ffmpegwriter][lifecycle]")
+{
+    if (!avcodec_find_encoder_by_name("aac")) return;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    FFmpegWriter writer(directory.filePath("audio.mp4").toStdString());
+    writer.SetAudioOptions(true, "aac", 12345, 2, LAYOUT_STEREO, 128000);
+    REQUIRE_THROWS(writer.Open());
+    CHECK_FALSE(writer.IsOpen());
+    writer.SetAudioOptions(true, "aac", 48000, 2, LAYOUT_STEREO, 128000);
+    REQUIRE_NOTHROW(writer.Open());
+    REQUIRE_NOTHROW(writer.Close());
+}
+
+TEST_CASE("Overlapping writers keep their muxing presets independent", "[ffmpegwriter][lifecycle]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto first_path = directory.filePath("first.mp4").toStdString();
+    const auto second_path = directory.filePath("second.mp4").toStdString();
+    FFmpegWriter first(first_path), second(second_path);
+    for (auto* writer : {&first, &second}) {
+        writer->SetVideoOptions(true, "mpeg4", Fraction(24, 1), 64, 64,
+                                Fraction(1, 1), false, false, 100000);
+        writer->PrepareStreams();
+    }
+    first.SetOption(VIDEO_STREAM, "muxing_preset", "mp4_faststart");
+    second.SetOption(VIDEO_STREAM, "muxing_preset", "mp4_fragmented");
+    first.Open();
+    second.Open();
+    auto frame = std::make_shared<Frame>(1, 64, 64, "red");
+    for (int n = 0; n < 216; ++n) {
+        first.WriteFrame(frame);
+        second.WriteFrame(frame);
+    }
+    first.Close();
+    second.Close();
+    std::ifstream first_file(first_path, std::ios::binary), second_file(second_path, std::ios::binary);
+    const std::string first_bytes((std::istreambuf_iterator<char>(first_file)), {});
+    const std::string second_bytes((std::istreambuf_iterator<char>(second_file)), {});
+    CHECK(first_bytes.find("moof") == std::string::npos);
+    CHECK(second_bytes.find("moof") != std::string::npos);
 }
 
 TEST_CASE("Writer close releases conversion storage and can be repeated", "[ffmpegwriter][cleanup]")

@@ -19,6 +19,7 @@
 #include <cstdarg>
 #include <iostream>
 #include <memory>
+#include <exception>
 #include <set>
 #include <cmath>
 #include <ctime>
@@ -71,9 +72,6 @@ std::string SoftwareEncoder(const std::string& name) {
 }
 #endif
 
-// Multiplexer parameters temporary storage
-AVDictionary *mux_dict = NULL;
-
 #if USE_HW_ACCEL
 static int set_hwframe_ctx(AVCodecContext *ctx, AVBufferRef *hw_device_ctx, int64_t width, int64_t height, AVPixelFormat format)
 {
@@ -125,11 +123,19 @@ FFmpegWriter::FFmpegWriter(const std::string& path) :
 	auto_detect_format();
 }
 
+FFmpegWriter::~FFmpegWriter() {
+	// Explicit Close reports finalization errors. Destruction must still release
+	// resources when an export exits through an exception.
+	try {
+		Close();
+	} catch (...) {
+	}
+}
+
 // Open the writer
 void FFmpegWriter::Open() {
-	if (!is_open) {
-		// Open the writer
-		is_open = true;
+	if (is_open) return;
+	try {
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 		gpu_export_failed = false;
 		gpu_export_logged = false;
@@ -174,6 +180,14 @@ void FFmpegWriter::Open() {
 		// Write header (if needed)
 		if (!write_header)
 			WriteHeader();
+		is_open = true;
+	} catch (...) {
+		const auto error = std::current_exception();
+		try {
+			Close();
+		} catch (...) {
+		}
+		std::rethrow_exception(error);
 	}
 }
 
@@ -194,11 +208,11 @@ void FFmpegWriter::auto_detect_format() {
 	}
 
 	// Update video & audio codec name
-	if (oc->oformat->video_codec != AV_CODEC_ID_NONE && info.has_video) {
+	if (oc->oformat->video_codec != AV_CODEC_ID_NONE && info.has_video && info.vcodec.empty()) {
 		const AVCodec *vcodec = avcodec_find_encoder(oc->oformat->video_codec);
 		info.vcodec = vcodec ? vcodec->name : std::string();
 	}
-	if (oc->oformat->audio_codec != AV_CODEC_ID_NONE && info.has_audio) {
+	if (oc->oformat->audio_codec != AV_CODEC_ID_NONE && info.has_audio && info.acodec.empty()) {
 		const AVCodec *acodec = avcodec_find_encoder(oc->oformat->audio_codec);
 		info.acodec = acodec ? acodec->name : std::string();
 	}
@@ -1039,10 +1053,9 @@ std::string FFmpegWriter::Test() {
 		av_free(buffer);
 		oc->pb = NULL;
 	}
-	if (video_st)
-		close_video(oc, video_st);
-	if (audio_st)
-		close_audio(oc, audio_st);
+	// Stream initialization can throw after allocating a codec context.
+	close_video(oc, video_st);
+	close_audio(oc, audio_st);
 	video_codec_ctx = NULL;
 	audio_codec_ctx = NULL;
 	video_st = NULL;
@@ -1086,6 +1099,7 @@ std::string FFmpegWriter::Test() {
 
 // Prepare & initialize streams and open codecs
 void FFmpegWriter::PrepareStreams() {
+	if (!oc) auto_detect_format();
 	if (!info.has_audio && !info.has_video)
 		throw InvalidOptions("No video or audio options have been set.  You must set has_video or has_audio (or both).", path);
 
@@ -1506,18 +1520,13 @@ void FFmpegWriter::flush_encoders() {
 void FFmpegWriter::close_video(AVFormatContext *oc, AVStream *st)
 {
 #if USE_HW_ACCEL
-	if (hw_en_on && hw_en_supported) {
-		if (hw_device_ctx) {
-			av_buffer_unref(&hw_device_ctx);
-			hw_device_ctx = NULL;
-		}
-	}
+	av_buffer_unref(&hw_device_ctx);
 #endif // USE_HW_ACCEL
 
 	// Free any previous memory allocations
 	if (video_codec_ctx != nullptr) {
 		AV_FREE_CONTEXT(video_codec_ctx);
-		av_free(video_codec_ctx);
+		av_freep(&video_codec_ctx);
 	}
 }
 
@@ -1548,7 +1557,7 @@ void FFmpegWriter::close_audio(AVFormatContext *oc, AVStream *st)
 	// Free any previous memory allocations
 	if (audio_codec_ctx != nullptr) {
 		AV_FREE_CONTEXT(audio_codec_ctx);
-		av_free(audio_codec_ctx);
+		av_freep(&audio_codec_ctx);
 	}
 }
 
@@ -1556,14 +1565,31 @@ void FFmpegWriter::close_audio(AVFormatContext *oc, AVStream *st)
 void FFmpegWriter::Close() {
 	if (!oc) return;
 	// Write trailer (if needed). A failed header leaves nothing to finish.
-	if (write_header && !write_trailer)
-		WriteTrailer();
+	std::exception_ptr error;
+	try {
+		if (write_header && !write_trailer)
+			WriteTrailer();
+	} catch (...) {
+		error = std::current_exception();
+	}
+	for (auto& item : av_frames) {
+		auto* frame = item.second;
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+		if (!frame->hw_frames_ctx)
+#endif
+			av_freep(&frame->data[0]);
+		AV_FREE_FRAME(&frame);
+	}
+	av_frames.clear();
+#if USE_HW_ACCEL
+	av_frame_free(&hw_frame);
+#endif
+	av_dict_free(&mux_dict);
 
 	// Close each codec
-	if (video_st)
-		close_video(oc, video_st);
-	if (audio_st)
-		close_audio(oc, audio_st);
+	// Stream initialization can throw after allocating a codec context.
+	close_video(oc, video_st);
+	close_audio(oc, audio_st);
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 	// Free pooled frames still tied to this encoder's CUDA context
 	ReleaseVulkanMemory();
@@ -1597,11 +1623,13 @@ void FFmpegWriter::Close() {
 
 	// Close writer
 	is_open = false;
+	is_writing = false;
 	prepare_streams = false;
 	write_header = false;
 	write_trailer = false;
 
 	Logger::Instance()->AppendDebugMethod("FFmpegWriter::Close");
+	if (error) std::rethrow_exception(error);
 }
 
 // Add an AVFrame to the cache

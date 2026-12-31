@@ -379,6 +379,56 @@ TEST_CASE("Vulkan capture encoding uploads CPU frames without readback", "[vulka
     CHECK(pixel.blue() < 25);
     reader.Close();
 }
+TEST_CASE("Closing one writer preserves another writer and retained preview frames", "[vulkan][writer][lifecycle]") {
+    if (!VulkanAvailable()) return;
+    const auto codec = GENERATE("libx264", "h264_vulkan");
+    if (!avcodec_find_encoder_by_name(codec)) {
+        WARN("Skipping unavailable encoder");
+        return;
+    }
+    if (std::string(codec) == "h264_vulkan") {
+        const auto encoders = openshot::GpuEncoders();
+        if (std::find(encoders.begin(), encoders.end(), codec) == encoders.end()) {
+            WARN("Skipping unavailable native Vulkan encoder");
+            return;
+        }
+    }
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto first_path = directory.filePath("cancelled.mp4").toStdString();
+    const auto second_path = directory.filePath("continuing.mp4").toStdString();
+    openshot::FFmpegWriter first(first_path), second(second_path);
+    for (auto* writer : {&first, &second}) {
+        writer->SetVideoOptions(true, codec, openshot::Fraction(24, 1), 128, 128,
+                                openshot::Fraction(1, 1), false, false, 1000000);
+        writer->Open();
+    }
+    auto preview = openshot::SolidVulkanImage(128, 128, Qt::red);
+    auto frame = std::make_shared<openshot::Frame>();
+    frame->AddDeferredImage(preview);
+    first.WriteFrame(frame);
+    second.WriteFrame(frame);
+    {
+        openshot::FFmpegWriter failed(directory.filePath("missing/failed.mp4").toStdString());
+        failed.SetVideoOptions(true, codec, openshot::Fraction(24, 1), 128, 128,
+                               openshot::Fraction(1, 1), false, false, 1000000);
+        CHECK_THROWS(failed.Open());
+        CHECK_FALSE(failed.IsOpen());
+    }
+    first.Close();
+    first.Close();
+    for (int n = 0; n < 3; ++n) second.WriteFrame(frame);
+    second.Close();
+    CHECK(preview->Materialize().pixelColor(64, 64) == QColor(Qt::red));
+    for (const auto& path : {first_path, second_path}) {
+        openshot::FFmpegReader reader(path);
+        reader.Open();
+        CHECK(reader.GetFrame(1)->GetImage()->pixelColor(64, 64).red() > 230);
+        CHECK(reader.info.video_length == (path == first_path ? 1 : 4));
+        reader.Close();
+    }
+}
+
 TEST_CASE("Vulkan export accepts CPU frames and keeps writers independent", "[vulkan][writer][fallback]") {
     // Run this with OPENSHOT_RENDER_BACKEND=cpu, an invalid Vulkan device, or
     // an older FFmpeg too: the requested codec must fall back before the header.

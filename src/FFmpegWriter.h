@@ -128,6 +128,7 @@ namespace openshot {
 		bool testing;
 
 		AVFormatContext* oc;
+		AVDictionary* mux_dict = nullptr;
 		AVStream *audio_st, *video_st;
 		AVCodecContext *video_codec_ctx;
 		AVCodecContext *audio_codec_ctx;
@@ -222,6 +223,9 @@ namespace openshot {
 		///
 		/// @param path The file path of the video file you want to open and read
 		FFmpegWriter(const std::string& path);
+		~FFmpegWriter() override;
+		FFmpegWriter(const FFmpegWriter&) = delete;
+		FFmpegWriter& operator=(const FFmpegWriter&) = delete;
 
 		/// Close the writer
 		void Close();
