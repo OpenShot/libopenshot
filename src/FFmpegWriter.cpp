@@ -2876,7 +2876,10 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 		const size_t source_bytes = size_t(image->bytesPerLine()) * src_h;
 		padded_src_pixels.resize(source_bytes + MY_INPUT_BUFFER_PADDING_SIZE);
 		memcpy(padded_src_pixels.data(), image->constBits(), source_bytes);
-		memset(padded_src_pixels.data() + source_bytes, 0, MY_INPUT_BUFFER_PADDING_SIZE);
+		// Repeat the last pixel, so an edge filter never blends in black.
+		for (size_t offset = 0; offset + 4 <= MY_INPUT_BUFFER_PADDING_SIZE && source_bytes >= 4; offset += 4)
+			memcpy(padded_src_pixels.data() + source_bytes + offset,
+			       padded_src_pixels.data() + source_bytes - 4, 4);
 		persistent_src_frame->data[0] = padded_src_pixels.data();
 	}
 

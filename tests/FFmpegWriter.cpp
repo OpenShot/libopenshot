@@ -29,6 +29,7 @@
 #include "Timeline.h"
 
 extern "C" {
+#include <libavutil/cpu.h>
 	#include <libavformat/avformat.h>
 }
 
@@ -70,6 +71,13 @@ TEST_CASE("Software export converts odd source sizes within its buffers", "[ffmp
     // and without scaling, for planar and packed encoder formats.
     const auto source = GENERATE(QSize(318, 18), QSize(317, 19), QSize(63, 5));
     const char* codec = GENERATE("mpeg4", "rawvideo");
+    // The plain C scaler (used where no accelerated one exists, as on some
+    // ARM builds) blends the pixel after the last row into the edge.
+    const bool accelerated = GENERATE(true, false);
+    struct CpuFlags {
+        explicit CpuFlags(bool accelerated) { if (!accelerated) av_force_cpu_flags(0); }
+        ~CpuFlags() { av_force_cpu_flags(-1); }
+    } cpu_flags(accelerated);
     QTemporaryDir directory;
     REQUIRE(directory.isValid());
     const auto output = directory.filePath("odd.avi").toStdString();
@@ -87,7 +95,7 @@ TEST_CASE("Software export converts odd source sizes within its buffers", "[ffmp
     const auto image = reader.GetFrame(6)->GetImage();
     REQUIRE(image);
     const auto last = image->pixelColor(image->width() - 1, image->height() - 1);
-    CAPTURE(codec, source.width(), source.height(), image->width(), image->height(), reader.info.pixel_format,
+    CAPTURE(accelerated, codec, source.width(), source.height(), image->width(), image->height(), reader.info.pixel_format,
             image->pixelColor(0, 0).name().toStdString(), last.name().toStdString());
     CHECK(last.red() == Approx(0x33).margin(12));
     CHECK(last.blue() == Approx(0x99).margin(12));
