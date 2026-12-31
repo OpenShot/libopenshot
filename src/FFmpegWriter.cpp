@@ -2123,6 +2123,19 @@ void FFmpegWriter::open_video(AVFormatContext *oc, AVStream *st) {
 #endif
 		switch (video_codec_ctx->codec_id) {
 			case AV_CODEC_ID_H264:
+				if (info.vcodec == "h264_nvenc" && allow_b_frames &&
+				    video_codec_ctx->max_b_frames > 0) {
+					// Honor explicit B-frame requests for offline NVENC encoding.
+					if (video_codec_ctx->profile < 0 ||
+					    video_codec_ctx->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE ||
+					    video_codec_ctx->profile == AV_PROFILE_H264_BASELINE) {
+						video_codec_ctx->profile = AV_PROFILE_H264_MAIN;
+						av_opt_set(video_codec_ctx->priv_data, "profile", "main", 0);
+					}
+					av_opt_set(video_codec_ctx->priv_data, "preset", "slow", 0);
+					av_opt_set_int(video_codec_ctx->priv_data, "zerolatency", 0, 0);
+					break;
+				}
 				video_codec_ctx->max_b_frames = 0;  // At least this GPU doesn't support b-frames
 				if (!vulkan_encoder) {
 					video_codec_ctx->profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
