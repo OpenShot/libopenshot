@@ -30,6 +30,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 #include "VulkanLoader.h"
+#include "VulkanQueue.h"
 namespace openshot {
 namespace {
 void Check(int result, const char* operation) {
@@ -236,25 +237,224 @@ std::shared_ptr<const FrameImage> VulkanFrameProcessor::Process(const AVFrame* f
 namespace {
 struct BufferDeleter { void operator()(AVBufferRef* p) const { av_buffer_unref(&p); } };
 using OwnedBuffer = std::unique_ptr<AVBufferRef, BufferDeleter>;
+// The upload cache mutex serializes use of this staging storage and command buffer.
+// Completed uploads leave no retained frame reference in this object.
+class UploadStaging {
+    OwnedBuffer device_owner;
+    AVHWDeviceContext* device_context;
+    AVVulkanDeviceContext* vk;
+    VkCommandPool commands = VK_NULL_HANDLE;
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t family = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize capacity = 0;
+    bool coherent = false;
+    bool pending = false;
+    OwnedFrame pending_frame;
+    PFN_vkCmdCopyBufferToImage copy_to_image = nullptr;
+
+    static void CheckResult(VkResult result, const char* operation) {
+        ReportVulkanResult(result);
+        if (result != VK_SUCCESS)
+            throw std::runtime_error(std::string(operation) + ": " + VulkanResultName(result));
+    }
+    void ReleaseBuffer() {
+        if (mapped) vkUnmapMemory(vk->act_dev, memory);
+        if (buffer) vkDestroyBuffer(vk->act_dev, buffer, nullptr);
+        if (memory) vkFreeMemory(vk->act_dev, memory, nullptr);
+        mapped = nullptr;
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        capacity = 0;
+    }
+    void Release() {
+        if (pending && vkWaitForFences(vk->act_dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+            vkDeviceWaitIdle(vk->act_dev);
+        pending_frame.reset();
+        ReleaseBuffer();
+        if (fence) vkDestroyFence(vk->act_dev, fence, nullptr);
+        if (commands) vkDestroyCommandPool(vk->act_dev, commands, nullptr);
+    }
+    void Wait() {
+        if (!pending) return;
+        CheckResult(vkWaitForFences(vk->act_dev, 1, &fence, VK_TRUE, UINT64_MAX), "Wait for image upload");
+        pending = false;
+        pending_frame.reset();
+        CheckResult(vkResetFences(vk->act_dev, 1, &fence), "Reset upload fence");
+    }
+    void Reserve(VkDeviceSize size) {
+        if (capacity >= size) return;
+        ReleaseBuffer();
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = size;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        CheckResult(vkCreateBuffer(vk->act_dev, &info, nullptr, &buffer), "Create upload staging buffer");
+        VkMemoryRequirements requirements;
+        vkGetBufferMemoryRequirements(vk->act_dev, buffer, &requirements);
+        VkPhysicalDeviceMemoryProperties properties;
+        vkGetPhysicalDeviceMemoryProperties(vk->phys_dev, &properties);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+            const auto flags = properties.memoryTypes[i].propertyFlags;
+            if (!(requirements.memoryTypeBits & (1u << i)) || !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            type = i;
+            if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) break;
+        }
+        if (type == UINT32_MAX) throw std::runtime_error("No host-visible upload staging memory");
+        coherent = properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = requirements.size;
+        allocation.memoryTypeIndex = type;
+        CheckResult(vkAllocateMemory(vk->act_dev, &allocation, nullptr, &memory), "Allocate upload staging memory");
+        CheckResult(vkBindBufferMemory(vk->act_dev, buffer, memory, 0), "Bind upload staging memory");
+        CheckResult(vkMapMemory(vk->act_dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped), "Map upload staging memory");
+        capacity = size;
+    }
+public:
+    explicit UploadStaging(AVBufferRef* owner) : device_owner(av_buffer_ref(owner)) {
+        if (!device_owner) throw std::bad_alloc();
+        device_context = reinterpret_cast<AVHWDeviceContext*>(device_owner->data);
+        vk = static_cast<AVVulkanDeviceContext*>(device_context->hwctx);
+        try {
+            const int selected = VulkanComputeQueueFamily(vk);
+            if (selected < 0) throw std::runtime_error("No Vulkan upload queue");
+            family = selected;
+            vkGetDeviceQueue(vk->act_dev, family, 0, &queue);
+            copy_to_image = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(vkGetDeviceProcAddr(vk->act_dev, "vkCmdCopyBufferToImage"));
+            if (!copy_to_image) throw std::runtime_error("Vulkan buffer-to-image copy unavailable");
+            VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pool.queueFamilyIndex = family;
+            pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            CheckResult(vkCreateCommandPool(vk->act_dev, &pool, nullptr, &commands), "Create upload command pool");
+            VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            allocate.commandPool = commands;
+            allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocate.commandBufferCount = 1;
+            CheckResult(vkAllocateCommandBuffers(vk->act_dev, &allocate, &command), "Allocate upload commands");
+            VkFenceCreateInfo create{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            CheckResult(vkCreateFence(vk->act_dev, &create, nullptr, &fence), "Create upload fence");
+        } catch (...) {
+            Release();
+            throw;
+        }
+    }
+    ~UploadStaging() { Release(); }
+    void Upload(const QImage& pixels, AVFrame* frame) {
+        Wait();
+        const VkDeviceSize row_bytes = VkDeviceSize(pixels.width()) * 4;
+        Reserve(row_bytes * pixels.height());
+        for (int y = 0; y < pixels.height(); ++y)
+            std::memcpy(static_cast<uint8_t*>(mapped) + y * row_bytes, pixels.constScanLine(y), row_bytes);
+        if (!coherent) {
+            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            range.memory = memory;
+            range.size = VK_WHOLE_SIZE;
+            CheckResult(vkFlushMappedMemoryRanges(vk->act_dev, 1, &range), "Flush upload staging memory");
+        }
+        auto* context = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
+        auto* frames = static_cast<AVVulkanFramesContext*>(context->hwctx);
+        auto* image = reinterpret_cast<AVVkFrame*>(frame->data[0]);
+        frames->lock_frame(context, image);
+        try {
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            CheckResult(vkBeginCommandBuffer(command, &begin), "Begin upload commands");
+            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            barrier.srcAccessMask = image->access[0];
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.oldLayout = image->layout[0];
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.srcQueueFamilyIndex = image->queue_family[0];
+            barrier.dstQueueFamilyIndex = image->queue_family[0] == VK_QUEUE_FAMILY_IGNORED ? VK_QUEUE_FAMILY_IGNORED : family;
+            barrier.image = image->img[0];
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {uint32_t(pixels.width()), uint32_t(pixels.height()), 1};
+            copy_to_image(command, buffer, image->img[0], barrier.newLayout, 1, &region);
+            CheckResult(vkEndCommandBuffer(command), "End upload commands");
+            const uint64_t wait = image->sem_value[0];
+            const uint64_t signal = wait + 1;
+            VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            timeline.waitSemaphoreValueCount = timeline.signalSemaphoreValueCount = 1;
+            timeline.pWaitSemaphoreValues = &wait;
+            timeline.pSignalSemaphoreValues = &signal;
+            const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
+            submit.waitSemaphoreCount = submit.signalSemaphoreCount = 1;
+            submit.pWaitSemaphores = submit.pSignalSemaphores = &image->sem[0];
+            submit.pWaitDstStageMask = &stage;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &command;
+            pending_frame = AllocateFrame();
+            Check(av_frame_ref(pending_frame.get(), frame), "Retain pending upload frame");
+            vk->lock_queue(device_context, family, 0);
+            const auto result = vkQueueSubmit(queue, 1, &submit, fence);
+            vk->unlock_queue(device_context, family, 0);
+            CheckResult(result, "Submit image upload");
+            pending = true;
+            image->sem_value[0] = signal;
+            image->layout[0] = barrier.newLayout;
+            image->access[0] = VK_ACCESS_TRANSFER_WRITE_BIT;
+            image->queue_family[0] = barrier.dstQueueFamilyIndex;
+        } catch (...) {
+            frames->unlock_frame(context, image);
+            throw;
+        }
+        frames->unlock_frame(context, image);
+        Wait();
+    }
+};
 struct UploadCache {
-    struct Entry { std::shared_ptr<const FrameImage> surface; int64_t bytes; uint64_t age; };
-    struct Pool { OwnedBuffer frames; uint64_t age; };
+    struct Entry { std::shared_ptr<const FrameImage> surface; int64_t bytes; uint64_t age; const void* pool; };
+    struct Pool { OwnedBuffer frames; uint64_t age; unsigned allocations = 0; int64_t bytes = 0; };
     std::mutex mutex;
+    std::unique_ptr<UploadStaging> staging;
     std::map<qint64, Entry> entries;
     // One frame pool per image size. A pool per upload leaked its device
     // memory on NVIDIA (about 1.5 MiB per 600x600 upload) and was slow.
     std::map<std::pair<int, int>, Pool> pools;
     int64_t bytes = 0;
+    int64_t pool_bytes = 0;
     uint64_t clock = 0;
 };
 // Never destroyed: freeing cached Vulkan frames from a static destructor at
 // process exit crashes the Windows NVIDIA driver, which may already be unloading.
 UploadCache& Uploads() { static auto* cache = new UploadCache; return *cache; }
+constexpr int64_t upload_budget = 64 * 1024 * 1024;
+void RetireUploadPool(UploadCache& cache, decltype(UploadCache::pools)::iterator pool) {
+    const auto* context = pool->second.frames->data;
+    for (auto entry = cache.entries.begin(); entry != cache.entries.end();) {
+        if (entry->second.pool != context) {
+            ++entry;
+            continue;
+        }
+        cache.bytes -= entry->second.bytes;
+        entry = cache.entries.erase(entry);
+    }
+    cache.pool_bytes -= pool->second.bytes;
+    cache.pools.erase(pool);
+}
+void RetireOldestUploadPool(UploadCache& cache) {
+    RetireUploadPool(cache, std::min_element(cache.pools.begin(), cache.pools.end(),
+        [](const auto& a, const auto& b) { return a.second.age < b.second.age; }));
+}
 AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
     auto found = cache.pools.find({width, height});
     if (found != cache.pools.end()) {
-        found->second.age = ++cache.clock;
-        return found->second.frames.get();
+        // Returned FFmpeg buffers remain pooled. Bound the pool's lifetime so
+        // a burst of retained frames cannot leave a permanent high-water mark.
+        if (found->second.allocations < 32) {
+            found->second.age = ++cache.clock;
+            return found->second.frames.get();
+        }
+        RetireUploadPool(cache, found);
     }
     AVBufferRef* device_ptr = nullptr;
     Check(CreateSharedVulkanDevice(&device_ptr), "Create image upload device");
@@ -271,18 +471,30 @@ AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
     Check(av_hwframe_ctx_init(pool.get()), "Initialize image upload pool");
     // Images still in use keep their own pool reference after it is dropped here.
     if (cache.pools.size() >= 8)
-        cache.pools.erase(std::min_element(cache.pools.begin(), cache.pools.end(),
-            [](const auto& a, const auto& b) { return a.second.age < b.second.age; }));
+        RetireOldestUploadPool(cache);
     auto* frames = pool.get();
     cache.pools.emplace(std::make_pair(width, height), UploadCache::Pool{std::move(pool), ++cache.clock});
     return frames;
 }
+void AllocateUploadFrame(UploadCache& cache, int width, int height, AVFrame* frame) {
+    Check(av_hwframe_get_buffer(UploadPool(cache, width, height), frame, 0), "Allocate uploaded image");
+    auto& pool = cache.pools.at({width, height});
+    const int64_t bytes = VulkanFrameImage(frame).GetBytes();
+    ++pool.allocations;
+    pool.bytes += bytes;
+    cache.pool_bytes += bytes;
+    // Charge every acquisition, including reused buffers, to bound retained GPU
+    // storage conservatively. Outstanding frames keep retired contexts alive.
+    while (cache.pool_bytes > upload_budget)
+        RetireOldestUploadPool(cache);
+}
+
 }
 std::shared_ptr<const FrameImage> AllocateVulkanImage(int width,int height) {
     if(width<=0 || height<=0) throw std::invalid_argument("Invalid Vulkan image dimensions");
     auto& cache=Uploads();const std::lock_guard<std::mutex> lock(cache.mutex);
     auto gpu=AllocateFrame();
-    Check(av_hwframe_get_buffer(UploadPool(cache,width,height),gpu.get(),0),"Allocate generated image");
+    AllocateUploadFrame(cache,width,height,gpu.get());
     return std::make_shared<VulkanFrameImage>(gpu.get(),true);
 }
 std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
@@ -295,51 +507,19 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
         found->second.age = ++cache.clock;
         return found->second.surface;
     }
-    auto* pool = UploadPool(cache, image.width(), image.height());
     QImage rgba = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
-    auto cpu = AllocateFrame();
-    auto gpu = AllocateFrame();
-    cpu->format = AV_PIX_FMT_RGBA; cpu->width = rgba.width(); cpu->height = rgba.height();
     if (rgba.isNull()) throw std::bad_alloc();
-    auto* frames = reinterpret_cast<AVHWFramesContext*>(pool->data);
-    auto* device = reinterpret_cast<AVVulkanDeviceContext*>(frames->device_ctx->hwctx);
-    cpu->data[0] = const_cast<uint8_t*>(rgba.constBits());
-    cpu->linesize[0] = rgba.bytesPerLine();
-#if defined(__linux__) && LIBAVUTIL_VERSION_MAJOR == 58
-    // On RADV with FFmpeg 6, importing transient QImage storage can cause
-    // rejected submissions (EFAULT) and device loss at preview sizes. The
-    // shared device is fixed for this process. Only stage affected uploads.
-    static const bool stage_uploads = [device] {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(device->phys_dev, &props);
-        if (props.vendorID != 0x1002) return false;
-        for (int i = 0; i < device->nb_enabled_dev_extensions; ++i)
-            if (std::strcmp(device->enabled_dev_extensions[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0)
-                return true;
-        return false;
-    }();
-    if (stage_uploads) {
-        // FFmpeg 6 uses its own staging buffer for negative strides. Store
-        // rows bottom-up and start at the last row to preserve orientation.
-        rgba = rgba.mirrored(false, true);
-        if (rgba.isNull()) throw std::bad_alloc();
-        cpu->data[0] = rgba.scanLine(rgba.height() - 1);
-        cpu->linesize[0] = -rgba.bytesPerLine();
+    auto gpu = AllocateFrame();
+    AllocateUploadFrame(cache, image.width(), image.height(), gpu.get());
+    auto* frames = reinterpret_cast<AVHWFramesContext*>(gpu->hw_frames_ctx->data);
+    if (!cache.staging) cache.staging = std::make_unique<UploadStaging>(frames->device_ref);
+    try {
+        cache.staging->Upload(rgba, gpu.get());
+    } catch (...) {
+        // Retire partially allocated resources and any submitted work before retrying.
+        cache.staging.reset();
+        throw;
     }
-#endif
-    Check(av_hwframe_get_buffer(pool, gpu.get(), 0), "Allocate uploaded image");
-    Check(av_hwframe_transfer_data(gpu.get(), cpu.get(), 0), "Upload CPU image");
-    // FFmpeg may copy straight from the CPU pixels (host-mapped memory) and
-    // returns before the copy runs; wait so rgba is not freed or reused first.
-    auto* uploaded = reinterpret_cast<AVVkFrame*>(gpu->data[0]);
-    VkSemaphoreWaitInfo copied{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-    copied.semaphoreCount = 1;
-    copied.pSemaphores = &uploaded->sem[0];
-    copied.pValues = &uploaded->sem_value[0];
-    const VkResult waited = vkWaitSemaphores(device->act_dev, &copied, UINT64_MAX);
-    ReportVulkanResult(waited);
-    if (waited != VK_SUCCESS)
-        throw std::runtime_error("Wait for CPU image upload: " + VulkanResultName(waited));
     gpu_metrics::Record(gpu_metrics::Upload);
     std::shared_ptr<const FrameImage> surface = std::make_shared<VulkanFrameImage>(gpu.get(), true);
 #ifdef __APPLE__
@@ -349,15 +529,15 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
                                QTransform(), 1.0, Qt::transparent);
 #endif
     const int64_t size = surface->GetBytes();
-    constexpr int64_t budget = 64 * 1024 * 1024;
-    if (size <= budget) {
+    constexpr int64_t budget = upload_budget;
+    if (size <= budget && cache.pools.count({image.width(), image.height()})) {
         while (!cache.entries.empty() && (cache.bytes + size > budget || cache.entries.size() >= 16)) {
             auto oldest = std::min_element(cache.entries.begin(), cache.entries.end(),
                 [](const auto& a, const auto& b) { return a.second.age < b.second.age; });
             cache.bytes -= oldest->second.bytes;
             cache.entries.erase(oldest);
         }
-        cache.entries.emplace(key, UploadCache::Entry{surface, size, ++cache.clock});
+        cache.entries.emplace(key, UploadCache::Entry{surface, size, ++cache.clock, gpu->hw_frames_ctx->data});
         cache.bytes += size;
     }
     return surface;
@@ -365,8 +545,9 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
 void ReleaseVulkanUploads() {
     auto& cache = Uploads();
     const std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.staging.reset();
     cache.entries.clear(); cache.bytes = 0;
-    cache.pools.clear();
+    cache.pools.clear(); cache.pool_bytes = 0;
 }
 
 }
