@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iterator>
 #include <vector>
+#include <memory>
 #include <sstream>
 #include <unistd.h>
 
@@ -37,6 +38,7 @@ extern "C" {
 #include "effects/CropHelpers.h"
 
 #include "FFmpegReader.h"
+#include "QtUtilities.h"
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
@@ -87,6 +89,13 @@ typedef struct VAAPIDecodeContext {
 
 
 using namespace openshot;
+namespace {
+struct DecoderFrameDeleter {
+    void operator()(AVFrame* frame) const { AV_FREE_FRAME(&frame); }
+};
+using DecoderFrame = std::unique_ptr<AVFrame, DecoderFrameDeleter>;
+}
+
 
 int hw_de_on = 0;
 #if USE_HW_ACCEL
@@ -1052,6 +1061,7 @@ void FFmpegReader::Close() {
 
 		// Mark as "closed"
 		is_open = false;
+		RemoveAVFrame(pFrame);
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 		vulkan_processor.reset();
 #endif
@@ -1961,8 +1971,11 @@ void FFmpegReader::NoteHardwareDecodeFailure(int err, const char* stage) {
 // Get an AVFrame (if any)
 bool FFmpegReader::GetAVFrame() {
 	int frameFinished = 0;
-	// Decode video frame
-	AVFrame *next_frame = AV_ALLOCATE_FRAME();
+	// A conversion exception can leave the previous decoded frame pending.
+	RemoveAVFrame(pFrame);
+	DecoderFrame next_frame_owner(AV_ALLOCATE_FRAME());
+	if (!next_frame_owner) throw OutOfMemory("Could not allocate decoder frame", path);
+	AVFrame* next_frame = next_frame_owner.get();
 
 #if IS_FFMPEG_3_2
 	int send_packet_err = 0;
@@ -2018,9 +2031,12 @@ bool FFmpegReader::GetAVFrame() {
 		int receive_frame_err = hw_decode_hard_failure ? AVERROR_EXTERNAL : 0;
 		AVFrame *decoded_frame = next_frame;
 		AVFrame *next_frame2;
+		DecoderFrame hardware_frame;
 #if USE_HW_ACCEL
 		if (hw_de_on && hw_de_supported) {
-			next_frame2 = AV_ALLOCATE_FRAME();
+			hardware_frame.reset(AV_ALLOCATE_FRAME());
+			if (!hardware_frame) throw OutOfMemory("Could not allocate hardware decoder frame", path);
+			next_frame2 = hardware_frame.get();
 		}
 		else
 #endif // USE_HW_ACCEL
@@ -2028,6 +2044,7 @@ bool FFmpegReader::GetAVFrame() {
 			next_frame2 = next_frame;
 		}
 		pFrame = AV_ALLOCATE_FRAME();
+		if (!pFrame) throw OutOfMemory("Could not allocate retained decoder frame", path);
 		while (receive_frame_err >= 0) {
 #if defined(OPENSHOT_ENABLE_GPU_FRAME) && !defined(__APPLE__)
             TraceVulkanDecoderCall("receive frame begin", this, pCodecCtx, nullptr);
@@ -2236,11 +2253,6 @@ bool FFmpegReader::GetAVFrame() {
 			// break out of loop after each successful image returned
 			break;
 		}
-#if USE_HW_ACCEL
-		if (hw_de_on && hw_de_supported && next_frame2 != next_frame) {
-			AV_FREE_FRAME(&next_frame2);
-		}
-	#endif // USE_HW_ACCEL
 #else
 		avcodec_decode_video2(pCodecCtx, next_frame, &frameFinished, packet);
 
@@ -2257,9 +2269,7 @@ bool FFmpegReader::GetAVFrame() {
 		}
 #endif // IS_FFMPEG_3_2
 
-	// deallocate the frame
-	AV_FREE_FRAME(&next_frame);
-
+	// Temporary decoder frames release their references on every exit path.
 	// Did we get a video frame?
 	return frameFinished;
 }
@@ -2583,12 +2593,17 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 
 	// Determine required buffer size and allocate buffer
 	const int bytes_per_pixel = 4;
-	int raw_buffer_size = (width * height * bytes_per_pixel) + 128;
+	const int image_size = av_image_get_buffer_size(PIX_FMT_RGBA, width, height, 1);
+	if (image_size < 0) throw OutOfMemory("Invalid decoded image size", path);
+	const size_t raw_buffer_size = size_t(image_size) + 128;
 
 	// Aligned memory allocation (for speed)
 	constexpr size_t ALIGNMENT = 32;  // AVX2
-	int buffer_size = ((raw_buffer_size + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
-	buffer = (unsigned char*) aligned_malloc(buffer_size, ALIGNMENT);
+	const size_t buffer_size = ((raw_buffer_size + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
+	std::unique_ptr<unsigned char, decltype(&openshot::aligned_free)> pixels_owner(
+		static_cast<unsigned char*>(aligned_malloc(buffer_size, ALIGNMENT)), &openshot::aligned_free);
+	if (!pixels_owner) throw OutOfMemory("Could not allocate decoded pixels", path);
+	buffer = pixels_owner.get();
 
 	// HDR (PQ/HLG) and BT.2020 sources keep 16 bits through scaling, then
 	// convert to SDR BT.709. Other sources convert straight to RGBA8.
@@ -2596,9 +2611,12 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 	const bool convert_color = source_color.NeedsConversion();
 	const AVPixelFormat rgb_pix_fmt = convert_color ? AV_PIX_FMT_RGBA64 : PIX_FMT_RGBA;
 	if (convert_color) {
-		hdr_buffer.resize(size_t(width) * height * 4);
+		const int hdr_size = av_image_get_buffer_size(AV_PIX_FMT_RGBA64, width, height, 32);
+		if (hdr_size < 0) throw OutOfMemory("Invalid HDR conversion size", path);
+		// swscale's vectorized conversion needs aligned rows and tail padding.
+		hdr_buffer.resize((size_t(hdr_size) + MY_INPUT_BUFFER_PADDING_SIZE + sizeof(uint16_t) - 1) / sizeof(uint16_t));
 		av_image_fill_arrays(pFrameRGB->data, pFrameRGB->linesize,
-			reinterpret_cast<uint8_t*>(hdr_buffer.data()), AV_PIX_FMT_RGBA64, width, height, 1);
+			reinterpret_cast<uint8_t*>(hdr_buffer.data()), AV_PIX_FMT_RGBA64, width, height, 32);
 		const auto* previous = sdr_converter ? &sdr_converter->Source() : nullptr;
 		if (!previous || previous->transfer != source_color.transfer || previous->bt2020 != source_color.bt2020 ||
 			previous->RelativePeak() != source_color.RelativePeak())
@@ -2659,7 +2677,7 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 				"src_height", src_height);
 		}
 #endif
-		free(buffer);
+		pixels_owner.reset();
 		AV_RESET_FRAME(pFrameRGB);
 		RemoveAVFrame(pFrame);
 		pFrame = NULL;
@@ -2672,14 +2690,13 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 	// Create or get the existing frame object
 	std::shared_ptr<Frame> f = CreateFrame(current_frame);
 
-	// Add Image data to frame
-	if (!ffmpeg_has_alpha(src_pix_fmt)) {
-		// Add image with no alpha channel, Speed optimization
-		f->AddImage(width, height, bytes_per_pixel, QImage::Format_RGBA8888_Premultiplied, buffer);
-	} else {
-		// Add image with alpha channel (this will be converted to premultipled when needed, but is slower)
-		f->AddImage(width, height, bytes_per_pixel, QImage::Format_RGBA8888, buffer);
-	}
+	const auto image_format = ffmpeg_has_alpha(src_pix_fmt)
+		? QImage::Format_RGBA8888 : QImage::Format_RGBA8888_Premultiplied;
+	auto pixels = std::make_shared<QImage>(buffer, width, height, width * bytes_per_pixel,
+		image_format, &openshot::cleanUpBuffer, buffer);
+	if (pixels->isNull()) throw OutOfMemory("Could not create decoded image", path);
+	pixels_owner.release(); // QImage now owns the aligned storage, including on exceptions.
+	f->AddImage(pixels);
 	ApplyFrameOrientation(f);
 	if (first_video_frame == 0 && !is_seeking) {
 		first_video_frame = current_frame;
@@ -3905,7 +3922,7 @@ void FFmpegReader::CheckFPS() {
 }
 
 // Remove AVFrame from cache (and deallocate its memory)
-void FFmpegReader::RemoveAVFrame(AVFrame *remove_frame) {
+void FFmpegReader::RemoveAVFrame(AVFrame *&remove_frame) {
 	// Remove pFrame (if exists)
 	if (remove_frame) {
 		// Referenced hardware frames release their image through AVBufferRef.
@@ -3916,10 +3933,8 @@ void FFmpegReader::RemoveAVFrame(AVFrame *remove_frame) {
 		}
 #endif
 		// Free memory
-		av_freep(&remove_frame->data[0]);
-#ifndef WIN32
+		if (!remove_frame->buf[0]) av_freep(&remove_frame->data[0]);
 		AV_FREE_FRAME(&remove_frame);
-#endif
 	}
 }
 

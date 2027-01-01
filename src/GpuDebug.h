@@ -9,6 +9,7 @@
 //   OPENSHOT_PRESENTATION_TEST=import-error|wait-error|upload-error|signal-error
 //                                        inject a GL handoff error to test fallback
 //   OPENSHOT_PRESENTATION_SYNC=wait       CPU waits instead of Vulkan/OpenGL semaphores
+//   OPENSHOT_GPU_MEMORY_LIMIT_MB=1024     treat the graphics card as having this much memory
 //   OPENSHOT_PRESENTATION_DEDICATED=0|1   force the preview buffer's memory allocation style
 #ifndef OPENSHOT_GPU_DEBUG_H
 #define OPENSHOT_GPU_DEBUG_H

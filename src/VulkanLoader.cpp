@@ -17,6 +17,20 @@ OPENSHOT_VULKAN_FUNCTIONS(OPENSHOT_VULKAN_DEFINE)
 #undef OPENSHOT_VULKAN_DEFINE
 
 namespace openshot {
+bool VulkanProcessExiting() {
+#if defined(_WIN32)
+    using Query = BOOLEAN (WINAPI*)();
+    const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    const auto query = ntdll ? reinterpret_cast<Query>(reinterpret_cast<void*>(
+        GetProcAddress(ntdll, "RtlDllShutdownInProgress"))) : nullptr;
+    return query && query();
+#else
+    return false;
+#endif
+}
+}
+
+namespace openshot {
 namespace {
 bool Load() {
     // Never unloaded: drivers keep threads and state for the process lifetime.

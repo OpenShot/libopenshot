@@ -14,6 +14,7 @@
 #include <memory>
 #include <fstream>
 #include <QTemporaryDir>
+#include <QDir>
 #include <QPainter>
 
 #include "openshot_catch.h"
@@ -28,6 +29,7 @@
 #include "Timeline.h"
 
 extern "C" {
+#include <libavutil/cpu.h>
 	#include <libavformat/avformat.h>
 }
 
@@ -44,6 +46,241 @@ AVStream* first_video_stream(AVFormatContext* format_context)
 	}
 	return nullptr;
 }
+}
+
+TEST_CASE("Invalid frame arguments preserve an open writer", "[ffmpegwriter][invalid-frames]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("valid.avi").toStdString();
+    FFmpegWriter writer(output);
+    writer.SetVideoOptions(true, "rawvideo", Fraction(24, 1), 64, 64,
+                           Fraction(1, 1), false, false, 100000);
+    writer.Open();
+    CHECK_THROWS(writer.WriteFrame(std::shared_ptr<Frame>()));
+    CHECK_THROWS(writer.WriteFrameAt(std::shared_ptr<Frame>(), 1));
+    CHECK_THROWS(writer.WriteMeasuredFrame(nullptr, 1));
+    CHECK(writer.IsOpen());
+    writer.WriteFrame(std::make_shared<Frame>(1, 64, 64, "red"));
+    writer.Close();
+}
+
+TEST_CASE("Software export converts odd source sizes within its buffers", "[ffmpegwriter][odd-sizes]")
+{
+    // Row strides that are not a multiple of the scaler's vector width, with
+    // and without scaling, for planar and packed encoder formats.
+    const auto source = GENERATE(QSize(318, 18), QSize(317, 19), QSize(63, 5));
+    const char* codec = GENERATE("mpeg4", "rawvideo");
+    // The plain C scaler (used where no accelerated one exists, as on some
+    // ARM builds) blends the pixel after the last row into the edge.
+    const bool accelerated = GENERATE(true, false);
+    struct CpuFlags {
+        explicit CpuFlags(bool accelerated) { if (!accelerated) av_force_cpu_flags(0); }
+        ~CpuFlags() { av_force_cpu_flags(-1); }
+    } cpu_flags(accelerated);
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("odd.avi").toStdString();
+    FFmpegWriter writer(output);
+    writer.SetVideoOptions(true, codec, Fraction(24, 1), 318, 18,
+                           Fraction(1, 1), false, false, 100000);
+    writer.Open();
+    for (int n = 1; n <= 12; ++n)
+        writer.WriteFrame(std::make_shared<Frame>(n, source.width(), source.height(), "#336699"));
+    writer.Close();
+    FFmpegReader reader(output);
+    reader.Open();
+    CHECK(reader.info.width == 318);
+    CHECK(reader.info.height == 18);
+    const auto image = reader.GetFrame(6)->GetImage();
+    REQUIRE(image);
+    const auto last = image->pixelColor(image->width() - 1, image->height() - 1);
+    CAPTURE(accelerated, codec, source.width(), source.height(), image->width(), image->height(), reader.info.pixel_format,
+            image->pixelColor(0, 0).name().toStdString(), last.name().toStdString());
+    CHECK(last.red() == Approx(0x33).margin(12));
+    CHECK(last.blue() == Approx(0x99).margin(12));
+    reader.Close();
+}
+
+TEST_CASE("PCM export sizes buffers for sample width and large channel blocks", "[ffmpegwriter][pcm-buffers]")
+{
+    const auto codec = GENERATE("pcm_s16le", "pcm_u8", "pcm_f64le");
+    const int channels = GENERATE(1, 8);
+    if (!avcodec_find_encoder_by_name(codec)) return;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("pcm.wav").toStdString();
+    const auto layout = channels == 1 ? LAYOUT_MONO : LAYOUT_7POINT1;
+    FFmpegWriter writer(output);
+    writer.SetAudioOptions(true, codec, 48000, channels, layout, 768000);
+    writer.Open();
+    for (int n = 1; n <= 2; ++n) {
+        auto frame = std::make_shared<Frame>(n, 1, 1, "black", 48000, channels);
+        frame->SampleRate(48000);
+        frame->ChannelsLayout(layout);
+        const std::vector<float> data(48000, n == 1 ? 0.25f : -0.25f);
+        for (int channel = 0; channel < channels; ++channel)
+            frame->AddAudio(true, channel, 0, data.data(), data.size(), 1.0);
+        writer.WriteFrame(frame);
+    }
+    writer.Close();
+    FFmpegReader reader(output);
+    reader.Open();
+    CHECK(reader.info.channels == channels);
+    CHECK(reader.info.duration == Approx(2.0).margin(0.01));
+    for (int n : {1, 36}) {
+        const auto frame = reader.GetFrame(n);
+        REQUIRE(frame->GetAudioSamplesCount() > 100);
+        CHECK(frame->GetAudioSamples(0)[100] == Approx(n == 1 ? 0.25 : -0.25).margin(0.01));
+    }
+    reader.Close();
+}
+
+TEST_CASE("Finalizing one stream also drains the other stream", "[ffmpegwriter][drain]")
+{
+    const bool raw_video = GENERATE(false, true);
+    const char* video_codec = raw_video ? "rawvideo" : "mpeg4";
+    const char* audio_codec = raw_video ? "aac" : "pcm_s16le";
+    if (!avcodec_find_encoder_by_name(audio_codec)) return;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto output = directory.filePath("drain.avi").toStdString();
+    FFmpegWriter writer(output);
+    writer.SetVideoOptions(true, video_codec, Fraction(24, 1), 64, 64,
+                           Fraction(1, 1), false, false, 100000);
+    writer.SetAudioOptions(true, audio_codec, 48000, 2, LAYOUT_STEREO, 128000);
+    writer.PrepareStreams();
+    if (!raw_video) {
+        writer.SetOption(VIDEO_STREAM, "allow_b_frames", "true");
+        writer.SetOption(VIDEO_STREAM, "max_b_frames", "2");
+    }
+    writer.Open();
+    for (int n = 1; n <= 12; ++n) {
+        auto frame = std::make_shared<Frame>(n, 64, 64, "red", 2000, 2);
+        frame->SampleRate(48000);
+        frame->ChannelsLayout(LAYOUT_STEREO);
+        frame->AddAudioSilence(2000);
+        writer.WriteFrame(frame);
+    }
+    writer.Close();
+    AVFormatContext* input = nullptr;
+    REQUIRE(avformat_open_input(&input, output.c_str(), nullptr, nullptr) == 0);
+    REQUIRE(avformat_find_stream_info(input, nullptr) >= 0);
+    int video_packets = 0, audio_packets = 0;
+    AVPacket packet = {};
+    while (av_read_frame(input, &packet) >= 0) {
+        const auto type = input->streams[packet.stream_index]->codecpar->codec_type;
+        video_packets += type == AVMEDIA_TYPE_VIDEO;
+        audio_packets += type == AVMEDIA_TYPE_AUDIO;
+        av_packet_unref(&packet);
+    }
+    avformat_close_input(&input);
+    CHECK(video_packets == 12);
+    if (raw_video) CHECK(audio_packets * 1024 >= 24000);
+}
+
+TEST_CASE("Writer failure rolls back open state and destruction finalizes output", "[ffmpegwriter][lifecycle]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto missing = directory.filePath("missing/output.avi").toStdString();
+    FFmpegWriter failed(missing);
+    failed.SetVideoOptions(true, "rawvideo", Fraction(24, 1), 64, 64,
+                           Fraction(1, 1), false, false, 100000);
+    REQUIRE_THROWS(failed.Open());
+    CHECK_FALSE(failed.IsOpen());
+    REQUIRE_NOTHROW(failed.Close());
+    REQUIRE_NOTHROW(failed.Close());
+    REQUIRE(QDir().mkpath(directory.filePath("missing")));
+    REQUIRE_NOTHROW(failed.Open());
+    CHECK(failed.IsOpen());
+    CHECK(failed.info.vcodec == "rawvideo");
+    failed.WriteFrame(std::make_shared<Frame>(1, 64, 64, "blue"));
+    failed.Close();
+
+    const auto output = directory.filePath("abandoned.avi").toStdString();
+    const auto aborted_export = [&] {
+        FFmpegWriter writer(output);
+        writer.SetVideoOptions(true, "rawvideo", Fraction(24, 1), 64, 64,
+                               Fraction(1, 1), false, false, 100000);
+        writer.Open();
+        writer.WriteFrame(std::make_shared<Frame>(1, 64, 64, "red"));
+        throw std::runtime_error("export interrupted");
+    };
+    REQUIRE_THROWS_WITH(aborted_export(), "export interrupted");
+    FFmpegReader reader(output);
+    REQUIRE_NOTHROW(reader.Open());
+    CHECK(reader.GetFrame(1)->GetImage()->pixelColor(32, 32).red() > 240);
+    reader.Close();
+}
+
+TEST_CASE("Partial audio initialization is released before retry", "[ffmpegwriter][lifecycle]")
+{
+    if (!avcodec_find_encoder_by_name("aac")) return;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    FFmpegWriter writer(directory.filePath("audio.mp4").toStdString());
+    writer.SetAudioOptions(true, "aac", 12345, 2, LAYOUT_STEREO, 128000);
+    REQUIRE_THROWS(writer.Open());
+    CHECK_FALSE(writer.IsOpen());
+    writer.SetAudioOptions(true, "aac", 48000, 2, LAYOUT_STEREO, 128000);
+    REQUIRE_NOTHROW(writer.Open());
+    REQUIRE_NOTHROW(writer.Close());
+}
+
+TEST_CASE("Overlapping writers keep their muxing presets independent", "[ffmpegwriter][lifecycle]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto first_path = directory.filePath("first.mp4").toStdString();
+    const auto second_path = directory.filePath("second.mp4").toStdString();
+    FFmpegWriter first(first_path), second(second_path);
+    for (auto* writer : {&first, &second}) {
+        writer->SetVideoOptions(true, "mpeg4", Fraction(24, 1), 64, 64,
+                                Fraction(1, 1), false, false, 100000);
+        writer->PrepareStreams();
+    }
+    first.SetOption(VIDEO_STREAM, "muxing_preset", "mp4_faststart");
+    second.SetOption(VIDEO_STREAM, "muxing_preset", "mp4_fragmented");
+    first.Open();
+    second.Open();
+    auto frame = std::make_shared<Frame>(1, 64, 64, "red");
+    for (int n = 0; n < 216; ++n) {
+        first.WriteFrame(frame);
+        second.WriteFrame(frame);
+    }
+    first.Close();
+    second.Close();
+    std::ifstream first_file(first_path, std::ios::binary), second_file(second_path, std::ios::binary);
+    const std::string first_bytes((std::istreambuf_iterator<char>(first_file)), {});
+    const std::string second_bytes((std::istreambuf_iterator<char>(second_file)), {});
+    CHECK(first_bytes.find("moof") == std::string::npos);
+    CHECK(second_bytes.find("moof") != std::string::npos);
+}
+
+TEST_CASE("Writer close releases conversion storage and can be repeated", "[ffmpegwriter][cleanup]")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto codec = GENERATE("rawvideo", "mpeg4");
+    for (int pass = 0; pass < 3; ++pass) {
+        const auto path = directory.filePath(QString("cleanup-%1.avi").arg(pass)).toStdString();
+        FFmpegWriter writer(path);
+        writer.SetVideoOptions(true, codec, Fraction(24, 1), 318, 180,
+                               Fraction(1, 1), false, false, 1000000);
+        writer.Open();
+        writer.WriteFrame(std::make_shared<Frame>(1, 318, 180, "red"));
+        writer.Close();
+        REQUIRE_FALSE(writer.IsOpen());
+        REQUIRE_NOTHROW(writer.Close());
+        FFmpegReader reader(path);
+        reader.Open();
+        CHECK(reader.GetFrame(1)->GetImage()->pixelColor(317, 179).red() > 240);
+        reader.Close();
+    }
+    FFmpegWriter unopened(directory.filePath("unopened.avi").toStdString());
+    REQUIRE_NOTHROW(unopened.Close());
+    REQUIRE_NOTHROW(unopened.Close());
 }
 
 TEST_CASE("Writer accepts changing input dimensions and row strides",

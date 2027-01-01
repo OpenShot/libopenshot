@@ -16,6 +16,8 @@
 #ifndef OPENSHOT_FFMPEG_WRITER_H
 #define OPENSHOT_FFMPEG_WRITER_H
 
+#include <vector>
+
 #include "ReaderBase.h"
 #include "WriterBase.h"
 
@@ -128,6 +130,7 @@ namespace openshot {
 		bool testing;
 
 		AVFormatContext* oc;
+		AVDictionary* mux_dict = nullptr;
 		AVStream *audio_st, *video_st;
 		AVCodecContext *video_codec_ctx;
 		AVCodecContext *audio_codec_ctx;
@@ -148,6 +151,7 @@ namespace openshot {
 		AVFrame *persistent_src_frame = nullptr;
 		AVFrame *persistent_dst_frame = nullptr;
 		uint8_t *persistent_dst_buffer = nullptr;
+		std::vector<uint8_t> padded_src_pixels; ///< Source copy with tail padding, used only when scaling
 		int persistent_dst_size = 0;
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 		bool gpu_export_failed = false; ///< Encode remaining frames from CPU pixels
@@ -208,6 +212,11 @@ namespace openshot {
 		/// write all queued frames' audio to the video file
 		void write_audio_packets(bool is_final, std::shared_ptr<openshot::Frame> frame);
 
+#if IS_FFMPEG_3_2
+		void drain_video_packets();
+		void send_video_frame(AVFrame* frame);
+#endif
+
 		/// write video frame
 		bool write_video_packet(std::shared_ptr<openshot::Frame> frame, AVFrame *frame_final);
 
@@ -222,6 +231,9 @@ namespace openshot {
 		///
 		/// @param path The file path of the video file you want to open and read
 		FFmpegWriter(const std::string& path);
+		~FFmpegWriter() override;
+		FFmpegWriter(const FFmpegWriter&) = delete;
+		FFmpegWriter& operator=(const FFmpegWriter&) = delete;
 
 		/// Close the writer
 		void Close();

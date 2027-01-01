@@ -18,6 +18,7 @@
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLWidget>
 #include <QPainter>
+#include <QElapsedTimer>
 #include <QThread>
 #include <QDebug>
 #include <QDockWidget>
@@ -164,7 +165,7 @@ struct Frames {
 
 namespace {
 void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullptr, bool cpuTransitions = false,
-                        bool uiTransitions = false) {
+                        bool uiTransitions = false, bool stalledHandoff = false) {
     if (!openshot::VulkanRenderingEnabled()) {
         WARN("Skipping Vulkan test: CPU mode, or no Vulkan library");
         return;
@@ -267,6 +268,25 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
         preview.grabFramebuffer();
         CHECK(preview.unpackStatePreserved);
         CHECK(preview.noGlErrors);
+        if (stalledHandoff) {
+            // The first draw queued Vulkan work behind a signal that never arrives.
+            REQUIRE(preview.nativeDraw);
+            QElapsedTimer timer;
+            timer.start();
+            preview.grabFramebuffer();
+            CHECK(timer.elapsed() < 10000);
+            CHECK_FALSE(preview.nativeDraw);
+            CHECK(preview.presenter.FallbackReason().find("timed out") != std::string::npos);
+            CHECK(preview.noGlErrors);
+            // Later paints stay on the CPU preview without waiting again.
+            timer.restart();
+            preview.presenter.Present(frame);
+            preview.grabFramebuffer();
+            CHECK(timer.elapsed() < 400);
+            CHECK_FALSE(preview.nativeDraw);
+            CHECK(preview.presenter.NativeDraws() == 1);
+            return;
+        }
         if (expectedFailure) {
             CHECK_FALSE(preview.nativeDraw);
             CHECK(preview.presenter.NativeDraws() == 0);
@@ -356,6 +376,29 @@ void CheckDockLifecycle(bool sharedContexts, const char* expectedFailure = nullp
             CHECK(image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::red));
         }
     }
+#ifndef __APPLE__
+    // Drop the last application reference immediately after submission, before Qt composes.
+    preview.makeCurrent();
+    auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(
+        openshot::SolidVulkanImage(64, 64, Qt::green));
+    REQUIRE(image);
+    auto source = std::make_shared<openshot::VulkanFrameImage>(image->GetFrame(), true);
+    std::weak_ptr<const openshot::VulkanFrameImage> pending = source;
+    auto frame = std::make_shared<openshot::Frame>();
+    frame->AddDeferredImage(source);
+    preview.presenter.Present(frame);
+    REQUIRE(preview.presenter.Draw(0, 0, 64, 64));
+    preview.presenter.Clear();
+    frame.reset();
+    source.reset();
+    CHECK_FALSE(pending.expired());
+    frame = std::make_shared<openshot::Frame>();
+    frame->AddDeferredImage(image);
+    preview.presenter.Present(frame);
+    REQUIRE(preview.presenter.Draw(0, 0, 64, 64));
+    CHECK(pending.expired());
+    preview.doneCurrent();
+#endif
     CHECK(openshot::VulkanFrameReadbackCount() == readbacks);
     if (uiTransitions) {
         CHECK(compositions > 0);
@@ -729,3 +772,14 @@ TEST_CASE("Vulkan presentation keeps image on GPU and preserves Qt overlays", "[
 }
 
 #include "VulkanPresentation.moc"
+
+#ifndef __APPLE__
+// Keep this test last: an unrecoverable handoff moves the whole process to the CPU.
+TEST_CASE("Vulkan preview falls back when OpenGL never signals the handoff", "[vulkan][presentation][handoff-failure][handoff-stall]") {
+    qputenv("OPENSHOT_PRESENTATION_TEST", "signal-missing");
+    qputenv("OPENSHOT_PRESENTATION_TIMEOUT_MS", "500");
+    CheckDockLifecycle(true, nullptr, false, false, true);
+    qunsetenv("OPENSHOT_PRESENTATION_TIMEOUT_MS");
+    qunsetenv("OPENSHOT_PRESENTATION_TEST");
+}
+#endif

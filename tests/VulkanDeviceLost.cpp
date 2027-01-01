@@ -65,6 +65,23 @@ TEST_CASE("A confirmed full Vulkan heap backs off temporarily", "[vulkan][memory
     CHECK_FALSE(pressure.Active(start + seconds(9)));
 }
 
+TEST_CASE("GPU memory keeps headroom below the driver's budget", "[vulkan][memory]") {
+    using namespace openshot::vulkan_memory;
+    constexpr uint64_t mib = 1024 * 1024;
+    // 15% of the budget, but never under 256 MiB or over 1 GiB.
+    CHECK(Headroom(1024 * mib) == 256 * mib);
+    CHECK(Headroom(3200 * mib) == 480 * mib);
+    CHECK(Headroom(16384 * mib) == 1024 * mib);
+
+    // A 3 GiB card: fine while half the headroom (230 MiB) stays free.
+    CHECK_FALSE(Critical({2700 * mib, 3072 * mib}));
+    CHECK(Critical({2900 * mib, 3072 * mib}));
+    // The image about to be allocated counts too.
+    CHECK(Critical({2700 * mib, 3072 * mib}, 200 * mib));
+    // No budget reported: never treated as full.
+    CHECK_FALSE(Critical({2048 * mib, 0}, 600 * mib));
+}
+
 TEST_CASE("Readback retries only recoverable allocation failures once", "[vulkan][memory]") {
     using openshot::vulkan_memory::Readback;
     int calls = 0, releases = 0;

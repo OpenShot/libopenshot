@@ -14,6 +14,7 @@
 #include "ColorManagement.h"
 #include "Settings.h"
 #include <array>
+#include <atomic>
 #include "GpuDevices.h"
 #include "GpuMetrics.h"
 #include "FrameScope.h"
@@ -73,6 +74,8 @@
 #include <map>
 #include <cstdlib>
 #include <memory>
+#include <deque>
+#include <set>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -144,6 +147,39 @@ TEST_CASE("Dropping Vulkan pools preserves outstanding pixels", "[vulkan][memory
     const auto next = openshot::SolidVulkanImage(128, 64, Qt::blue);
     CHECK(frame->Materialize().pixelColor(42, 21) == QColor(Qt::red));
     CHECK(next->Materialize().pixelColor(42, 21) == QColor(Qt::blue));
+}
+
+TEST_CASE("Resizing the preview returns the old size's GPU memory", "[vulkan][memory]") {
+    if (!VulkanAvailable()) return;
+    using namespace openshot::vulkan_memory;
+    constexpr uint64_t mib = 1024 * 1024;
+    openshot::ReleaseVulkanMemory();
+    if (!QueryHeap().budget) {
+        WARN("Skipping: this driver does not report its memory budget");
+        return;
+    }
+    // Fill a cache at one size, as playback does, then drop it, as a resize does.
+    const auto play = [](int width, int height, int frames) {
+        std::vector<std::shared_ptr<const openshot::FrameImage>> cached;
+        for (int n = 0; n < frames; ++n)
+            cached.push_back(openshot::SolidVulkanImage(width, height, QColor(n % 255, 40, 90)));
+        return QueryHeap().usage;
+    };
+    const uint64_t baseline = QueryHeap().usage;
+    const uint64_t first = play(1920, 1080, 40);
+    REQUIRE(first > baseline + 200 * mib);
+    // Keep playing at other sizes. Each earlier size must be given back.
+    uint64_t peak = first;
+    for (const QSize size : {QSize(1280, 720), QSize(1600, 900), QSize(960, 540), QSize(1920, 1088)}) {
+        play(size.width(), size.height(), 40);
+        for (int n = 0; n < 300; ++n) openshot::SolidVulkanImage(size.width(), size.height(), Qt::blue);
+        peak = std::max<uint64_t>(peak, QueryHeap().usage);
+    }
+    CAPTURE(baseline / mib, first / mib, peak / mib);
+    // One size at a time, not the sum of all five (about 1 GiB here).
+    CHECK(peak < first + 150 * mib);
+    openshot::ReleaseVulkanMemory();
+    CHECK(QueryHeap().usage < baseline + 32 * mib);
 }
 
 TEST_CASE("Vulkan GPU listing reports the card OpenShot renders with", "[vulkan][hardware]") {
@@ -378,6 +414,56 @@ TEST_CASE("Vulkan capture encoding uploads CPU frames without readback", "[vulka
     CHECK(pixel.blue() < 25);
     reader.Close();
 }
+TEST_CASE("Closing one writer preserves another writer and retained preview frames", "[vulkan][writer][lifecycle]") {
+    if (!VulkanAvailable()) return;
+    const auto codec = GENERATE("libx264", "h264_vulkan");
+    if (!avcodec_find_encoder_by_name(codec)) {
+        WARN("Skipping unavailable encoder");
+        return;
+    }
+    if (std::string(codec) == "h264_vulkan") {
+        const auto encoders = openshot::GpuEncoders();
+        if (std::find(encoders.begin(), encoders.end(), codec) == encoders.end()) {
+            WARN("Skipping unavailable native Vulkan encoder");
+            return;
+        }
+    }
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto first_path = directory.filePath("cancelled.mp4").toStdString();
+    const auto second_path = directory.filePath("continuing.mp4").toStdString();
+    openshot::FFmpegWriter first(first_path), second(second_path);
+    for (auto* writer : {&first, &second}) {
+        writer->SetVideoOptions(true, codec, openshot::Fraction(24, 1), 128, 128,
+                                openshot::Fraction(1, 1), false, false, 1000000);
+        writer->Open();
+    }
+    auto preview = openshot::SolidVulkanImage(128, 128, Qt::red);
+    auto frame = std::make_shared<openshot::Frame>();
+    frame->AddDeferredImage(preview);
+    first.WriteFrame(frame);
+    second.WriteFrame(frame);
+    {
+        openshot::FFmpegWriter failed(directory.filePath("missing/failed.mp4").toStdString());
+        failed.SetVideoOptions(true, codec, openshot::Fraction(24, 1), 128, 128,
+                               openshot::Fraction(1, 1), false, false, 1000000);
+        CHECK_THROWS(failed.Open());
+        CHECK_FALSE(failed.IsOpen());
+    }
+    first.Close();
+    first.Close();
+    for (int n = 0; n < 3; ++n) second.WriteFrame(frame);
+    second.Close();
+    CHECK(preview->Materialize().pixelColor(64, 64) == QColor(Qt::red));
+    for (const auto& path : {first_path, second_path}) {
+        openshot::FFmpegReader reader(path);
+        reader.Open();
+        CHECK(reader.GetFrame(1)->GetImage()->pixelColor(64, 64).red() > 230);
+        CHECK(reader.info.video_length == (path == first_path ? 1 : 4));
+        reader.Close();
+    }
+}
+
 TEST_CASE("Vulkan export accepts CPU frames and keeps writers independent", "[vulkan][writer][fallback]") {
     // Run this with OPENSHOT_RENDER_BACKEND=cpu, an invalid Vulkan device, or
     // an older FFmpeg too: the requested codec must fall back before the header.
@@ -461,6 +547,49 @@ TEST_CASE("Vulkan export recovers from an incompatible GPU surface", "[vulkan][h
     CHECK(image->pixelColor(128,128).blue()<25);
     reader.Close();
 }
+TEST_CASE("Vulkan YUV readback preserves the last column at unaligned widths", "[vulkan][readback]") {
+    if (!VulkanAvailable()) return;
+    AVBufferRef* raw_device = nullptr;
+    REQUIRE(openshot::CreateSharedVulkanDevice(&raw_device) >= 0);
+    Buffer device(raw_device);
+    Buffer pool(av_hwframe_ctx_alloc(device.get()));
+    REQUIRE(pool);
+    auto* context = reinterpret_cast<AVHWFramesContext*>(pool->data);
+    context->format = AV_PIX_FMT_VULKAN;
+    context->sw_format = AV_PIX_FMT_YUV420P;
+    context->width = 318;
+    context->height = 18;
+    REQUIRE(av_hwframe_ctx_init(pool.get()) >= 0);
+    Frame cpu(av_frame_alloc()), gpu(av_frame_alloc());
+    REQUIRE(cpu);
+    REQUIRE(gpu);
+    cpu->format = context->sw_format;
+    cpu->width = context->width;
+    cpu->height = context->height;
+    REQUIRE(av_frame_get_buffer(cpu.get(), 0) >= 0);
+    for (int plane = 0; plane < 3; ++plane) {
+        const int rows = plane ? cpu->height / 2 : cpu->height;
+        std::fill_n(cpu->data[plane], rows * cpu->linesize[plane], plane ? 128 : 235);
+    }
+    REQUIRE(av_hwframe_get_buffer(pool.get(), gpu.get(), 0) >= 0);
+    REQUIRE(av_hwframe_transfer_data(gpu.get(), cpu.get(), 0) >= 0);
+    auto pixels = openshot::VulkanFrameImage(gpu.get()).Materialize();
+    REQUIRE(pixels.size() == QSize(318, 18));
+    const int first = pixels.pixelColor(0, 0).red();
+    CAPTURE(first, pixels.pixelColor(316, 17).red(), pixels.pixelColor(317, 0).red());
+#ifdef __APPLE__
+    // Mac video arrives through VideoToolbox. FFmpeg's planar YUV upload is
+    // not used there, and some Metal devices return black for it.
+    if (first < 250) {
+        WARN("Skipping Vulkan test: FFmpeg planar YUV upload does not round-trip on this Metal device");
+        return;
+    }
+#endif
+    CHECK(first >= 250);
+    CHECK(pixels.pixelColor(317, 17).red() >= 250);
+    CHECK(pixels.format() == QImage::Format_RGBA8888_Premultiplied);
+}
+
 TEST_CASE("Vulkan affine surfaces preserve alpha color and ownership", "[vulkan][hardware]") {
     if(!VulkanAvailable()) return;
     AVBufferRef* device_ptr=nullptr;
@@ -751,6 +880,107 @@ TEST_CASE("Vulkan uploads preserve row order after releasing preview pixels", "[
         CHECK(pixels.pixelColor(11, size.height() - 24) == QColor(Qt::red));
     }
 }
+
+TEST_CASE("CPU image upload copies padded rows without changing orientation", "[vulkan][upload]") {
+    if (!VulkanAvailable()) return;
+    const int width = 193, height = 109, stride = width * 4 + 36;
+    std::shared_ptr<const openshot::FrameImage> uploaded;
+    {
+        std::vector<uchar> storage(stride * height, 0x7f);
+        QImage pixels(storage.data(), width, height, stride, QImage::Format_RGBA8888_Premultiplied);
+        pixels.fill(QColor(100, 50, 150, 128));
+        pixels.setPixelColor(0, 0, Qt::red);
+        pixels.setPixelColor(width - 1, height - 1, Qt::blue);
+        uploaded = openshot::UploadVulkanImage(pixels);
+        pixels.fill(Qt::green);
+    }
+    auto pixels = uploaded->Materialize();
+    CHECK(pixels.pixelColor(0, 0) == QColor(Qt::red));
+    CHECK(pixels.pixelColor(width - 1, height - 1) == QColor(Qt::blue));
+    const auto middle = pixels.pixelColor(80, 50);
+    CHECK(std::abs(middle.red() - 100) <= 2);
+    CHECK(std::abs(middle.green() - 50) <= 2);
+    CHECK(std::abs(middle.blue() - 150) <= 2);
+    CHECK(middle.alpha() == 128);
+    uploaded.reset();
+    openshot::ReleaseVulkanUploads();
+}
+
+#ifndef __APPLE__
+// macOS returns a compositor-owned IOSurface instead of the original upload pool.
+TEST_CASE("Steady uploads reuse one pool instead of creating new ones", "[vulkan][upload][memory]") {
+    if (!VulkanAvailable()) return;
+    openshot::ReleaseVulkanUploads();
+    // A clip decoded on the CPU uploads a new image for every frame. The
+    // player keeps a window of recent frames, or none at all.
+    const int window = GENERATE(0, 30);
+    const auto size = GENERATE(QSize(1280, 720), QSize(1920, 1080));
+    std::set<const void*> pools;
+    std::deque<std::shared_ptr<const openshot::FrameImage>> recent;
+    for (int n = 0; n < 300; ++n) {
+        QImage pixels(size, QImage::Format_RGBA8888_Premultiplied);
+        pixels.fill(QColor(n % 255, 40, 90));
+        auto surface = openshot::UploadVulkanImage(pixels);
+        auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(surface);
+        REQUIRE(image);
+        pools.insert(image->GetFrame()->hw_frames_ctx->data);
+        recent.push_back(surface);
+        while (int(recent.size()) > window) recent.pop_front();
+    }
+    CAPTURE(window, size.width(), pools.size());
+    CHECK(pools.size() == 1);
+    recent.clear();
+    openshot::ReleaseVulkanUploads();
+}
+
+TEST_CASE("Upload pools retire after bursts without invalidating retained images", "[vulkan][upload][memory]") {
+    if (!VulkanAvailable()) return;
+    openshot::ReleaseVulkanUploads();
+    const auto size = GENERATE(QSize(128, 64), QSize(2048, 1024));
+    const bool changing_sizes = GENERATE(false, true);
+    int created_pools = 0;
+    auto live_pools = std::make_shared<std::atomic<int>>(0);
+    const auto track_pool = [&](const std::shared_ptr<const openshot::FrameImage>& surface) {
+        auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(surface);
+        REQUIRE(image);
+        auto* context = reinterpret_cast<AVHWFramesContext*>(image->GetFrame()->hw_frames_ctx->data);
+        if (!context->user_opaque) {
+            REQUIRE(context->free == nullptr);
+            ++created_pools;
+            ++*live_pools;
+            context->user_opaque = new std::shared_ptr<std::atomic<int>>(live_pools);
+            context->free = [](AVHWFramesContext* context) {
+                auto* counter = static_cast<std::shared_ptr<std::atomic<int>>*>(context->user_opaque);
+                --**counter;
+                delete counter;
+            };
+        }
+    };
+    std::shared_ptr<const openshot::FrameImage> retained;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        std::vector<std::shared_ptr<const openshot::FrameImage>> burst;
+        const int count = size.width() == 128 ? 80 : 12;
+        for (int n = 0; n < count; ++n) {
+            const QSize upload_size(size.width() + (changing_sizes ? n % 12 : 0), size.height());
+            QImage pixels(upload_size, QImage::Format_RGBA8888_Premultiplied);
+            pixels.fill(Qt::red);
+            auto surface = openshot::UploadVulkanImage(pixels);
+            track_pool(surface);
+            burst.push_back(surface);
+            if (!retained) retained = surface;
+        }
+        burst.clear();
+        // At most eight cached sizes plus the explicitly retained old pool.
+        CHECK(live_pools->load() <= (changing_sizes ? 9 : 2));
+        CHECK(retained->Materialize().pixelColor(42, 21) == QColor(Qt::red));
+    }
+    CHECK(created_pools >= 3);
+    retained.reset();
+    openshot::ReleaseVulkanUploads();
+    CHECK(live_pools->load() == 0);
+}
+
+#endif
 
 TEST_CASE("CPU image uploads cache pixels and preserve alpha ownership", "[vulkan][hardware][upload]") {
     if (!VulkanAvailable()) return;

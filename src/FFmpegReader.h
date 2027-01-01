@@ -377,7 +377,7 @@ namespace openshot {
 		std::shared_ptr<openshot::Frame> ReadStream(int64_t requested_frame);
 
 		/// Remove AVFrame from cache (and deallocate its memory)
-		void RemoveAVFrame(AVFrame *);
+		void RemoveAVFrame(AVFrame *&);
 
 		/// Remove AVPacket from cache (and deallocate its memory)
 		void RemoveAVPacket(AVPacket *);

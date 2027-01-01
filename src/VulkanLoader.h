@@ -30,7 +30,7 @@
     X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkInvalidateMappedMemoryRanges) \
     X(vkMapMemory) X(vkQueueSubmit) X(vkResetFences) X(vkUnmapMemory) \
-    X(vkUpdateDescriptorSets) X(vkWaitForFences) X(vkWaitSemaphores)
+    X(vkUpdateDescriptorSets) X(vkGetFenceStatus) X(vkWaitForFences) X(vkWaitSemaphores)
 
 // Hidden, so other libraries in the process never bind to these pointers
 #if defined(_WIN32)
@@ -46,4 +46,7 @@ namespace openshot {
 // True when the Vulkan library and every function above were found. Cheap
 // after the first call; nothing may call Vulkan when it returns false.
 bool LoadVulkan();
+// True once the process has begun exiting on Windows. The graphics driver is
+// shutting down by then, and waiting on or freeing GPU work crashes inside it.
+bool VulkanProcessExiting();
 }
