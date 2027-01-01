@@ -74,6 +74,8 @@
 #include <map>
 #include <cstdlib>
 #include <memory>
+#include <deque>
+#include <set>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -873,6 +875,31 @@ TEST_CASE("CPU image upload copies padded rows without changing orientation", "[
 
 #ifndef __APPLE__
 // macOS returns a compositor-owned IOSurface instead of the original upload pool.
+TEST_CASE("Steady uploads reuse one pool instead of creating new ones", "[vulkan][upload][memory]") {
+    if (!VulkanAvailable()) return;
+    openshot::ReleaseVulkanUploads();
+    // A clip decoded on the CPU uploads a new image for every frame. The
+    // player keeps a window of recent frames, or none at all.
+    const int window = GENERATE(0, 30);
+    const auto size = GENERATE(QSize(1280, 720), QSize(1920, 1080));
+    std::set<const void*> pools;
+    std::deque<std::shared_ptr<const openshot::FrameImage>> recent;
+    for (int n = 0; n < 300; ++n) {
+        QImage pixels(size, QImage::Format_RGBA8888_Premultiplied);
+        pixels.fill(QColor(n % 255, 40, 90));
+        auto surface = openshot::UploadVulkanImage(pixels);
+        auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(surface);
+        REQUIRE(image);
+        pools.insert(image->GetFrame()->hw_frames_ctx->data);
+        recent.push_back(surface);
+        while (int(recent.size()) > window) recent.pop_front();
+    }
+    CAPTURE(window, size.width(), pools.size());
+    CHECK(pools.size() == 1);
+    recent.clear();
+    openshot::ReleaseVulkanUploads();
+}
+
 TEST_CASE("Upload pools retire after bursts without invalidating retained images", "[vulkan][upload][memory]") {
     if (!VulkanAvailable()) return;
     openshot::ReleaseVulkanUploads();

@@ -19,6 +19,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 extern "C" {
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersrc.h>
@@ -239,6 +240,7 @@ struct BufferDeleter { void operator()(AVBufferRef* p) const { av_buffer_unref(&
 using OwnedBuffer = std::unique_ptr<AVBufferRef, BufferDeleter>;
 // The upload cache mutex serializes use of this staging storage and command buffer.
 // Completed uploads leave no retained frame reference in this object.
+constexpr uint64_t upload_timeout_ns = 5ull * 1000 * 1000 * 1000;
 class UploadStaging {
     OwnedBuffer device_owner;
     AVHWDeviceContext* device_context;
@@ -254,6 +256,7 @@ class UploadStaging {
     VkDeviceSize capacity = 0;
     bool coherent = false;
     bool pending = false;
+    bool stuck = false;
     OwnedFrame pending_frame;
     PFN_vkCmdCopyBufferToImage copy_to_image = nullptr;
 
@@ -272,8 +275,13 @@ class UploadStaging {
         capacity = 0;
     }
     void Release() {
-        if (pending && vkWaitForFences(vk->act_dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
-            vkDeviceWaitIdle(vk->act_dev);
+        if (pending && (stuck || vkWaitForFences(vk->act_dev, 1, &fence, VK_TRUE, upload_timeout_ns) != VK_SUCCESS)) {
+            // The GPU may still use these objects. Keep them until exit
+            // instead of destroying them under a submission that never ended.
+            (void) pending_frame.release();
+            (void) device_owner.release();
+            return;
+        }
         pending_frame.reset();
         ReleaseBuffer();
         if (fence) vkDestroyFence(vk->act_dev, fence, nullptr);
@@ -281,7 +289,17 @@ class UploadStaging {
     }
     void Wait() {
         if (!pending) return;
-        CheckResult(vkWaitForFences(vk->act_dev, 1, &fence, VK_TRUE, UINT64_MAX), "Wait for image upload");
+        const VkResult waited = vkWaitForFences(vk->act_dev, 1, &fence, VK_TRUE, upload_timeout_ns);
+        if (waited == VK_TIMEOUT) {
+            // Every upload shares this lock, so an endless wait would stop all
+            // playback without an error. Treat it like a lost device: the
+            // session continues on the CPU.
+            stuck = true;
+            Logger::Instance()->Log("GPU image upload timed out", Logger::LevelWarning);
+            ReportVulkanResult(VK_ERROR_DEVICE_LOST);
+            throw std::runtime_error("Wait for image upload: timed out");
+        }
+        CheckResult(waited, "Wait for image upload");
         pending = false;
         pending_frame.reset();
         CheckResult(vkResetFences(vk->act_dev, 1, &fence), "Reset upload fence");
@@ -413,7 +431,16 @@ public:
 };
 struct UploadCache {
     struct Entry { std::shared_ptr<const FrameImage> surface; int64_t bytes; uint64_t age; const void* pool; };
-    struct Pool { OwnedBuffer frames; uint64_t age; unsigned allocations = 0; int64_t bytes = 0; };
+    // Images handed out from a pool and still alive. Updated when an image
+    // is destroyed, on any thread, so it is shared and atomic.
+    struct InUse { std::atomic<int64_t> buffers{0}; std::atomic<int64_t> bytes{0}; };
+    // buffers/bytes count each distinct GPU buffer the pool has created. A
+    // buffer FFmpeg hands out again is not counted twice.
+    struct Pool {
+        OwnedBuffer frames; uint64_t age;
+        std::unordered_set<const void*> buffers; int64_t bytes = 0;
+        std::shared_ptr<InUse> in_use = std::make_shared<InUse>();
+    };
     std::mutex mutex;
     std::unique_ptr<UploadStaging> staging;
     std::map<qint64, Entry> entries;
@@ -421,13 +448,23 @@ struct UploadCache {
     // memory on NVIDIA (about 1.5 MiB per 600x600 upload) and was slow.
     std::map<std::pair<int, int>, Pool> pools;
     int64_t bytes = 0;
-    int64_t pool_bytes = 0;
     uint64_t clock = 0;
 };
 // Never destroyed: freeing cached Vulkan frames from a static destructor at
 // process exit crashes the Windows NVIDIA driver, which may already be unloading.
 UploadCache& Uploads() { static auto* cache = new UploadCache; return *cache; }
 constexpr int64_t upload_budget = 64 * 1024 * 1024;
+// A pool keeps every buffer it ever created, so after a burst of retained
+// images it holds spare buffers for good. Retire it once it holds more spare
+// buffers than steady playback needs. Uploading or reusing a buffer never
+// retires a pool by itself: creating pools is slow and leaks on some drivers.
+constexpr int64_t spare_buffer_limit = 32;
+constexpr int64_t spare_bytes_limit = upload_budget / 4;
+bool HoldsTooManySpares(const UploadCache::Pool& pool) {
+    const int64_t spare_buffers = int64_t(pool.buffers.size()) - pool.in_use->buffers.load();
+    const int64_t spare_bytes = pool.bytes - pool.in_use->bytes.load();
+    return spare_buffers > spare_buffer_limit || (spare_buffers > 2 && spare_bytes > spare_bytes_limit);
+}
 void RetireUploadPool(UploadCache& cache, decltype(UploadCache::pools)::iterator pool) {
     const auto* context = pool->second.frames->data;
     for (auto entry = cache.entries.begin(); entry != cache.entries.end();) {
@@ -438,7 +475,6 @@ void RetireUploadPool(UploadCache& cache, decltype(UploadCache::pools)::iterator
         cache.bytes -= entry->second.bytes;
         entry = cache.entries.erase(entry);
     }
-    cache.pool_bytes -= pool->second.bytes;
     cache.pools.erase(pool);
 }
 void RetireOldestUploadPool(UploadCache& cache) {
@@ -450,7 +486,7 @@ AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
     if (found != cache.pools.end()) {
         // Returned FFmpeg buffers remain pooled. Bound the pool's lifetime so
         // a burst of retained frames cannot leave a permanent high-water mark.
-        if (found->second.allocations < 32) {
+        if (!HoldsTooManySpares(found->second)) {
             found->second.age = ++cache.clock;
             return found->second.frames.get();
         }
@@ -476,17 +512,25 @@ AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
     cache.pools.emplace(std::make_pair(width, height), UploadCache::Pool{std::move(pool), ++cache.clock});
     return frames;
 }
-void AllocateUploadFrame(UploadCache& cache, int width, int height, AVFrame* frame) {
+// Allocates a pooled GPU image and returns it with its use recorded, so the
+// pool knows which of its buffers are spare.
+std::shared_ptr<const VulkanFrameImage> AllocateUploadImage(UploadCache& cache, int width, int height, AVFrame* frame) {
     Check(av_hwframe_get_buffer(UploadPool(cache, width, height), frame, 0), "Allocate uploaded image");
     auto& pool = cache.pools.at({width, height});
-    const int64_t bytes = VulkanFrameImage(frame).GetBytes();
-    ++pool.allocations;
-    pool.bytes += bytes;
-    cache.pool_bytes += bytes;
-    // Charge every acquisition, including reused buffers, to bound retained GPU
-    // storage conservatively. Outstanding frames keep retired contexts alive.
-    while (cache.pool_bytes > upload_budget)
-        RetireOldestUploadPool(cache);
+    auto image = std::make_unique<VulkanFrameImage>(frame, true);
+    const int64_t bytes = image->GetBytes();
+    if (pool.buffers.insert(frame->data[0]).second)
+        pool.bytes += bytes;
+    auto in_use = pool.in_use;
+    std::shared_ptr<const VulkanFrameImage> tracked(image.get(), [in_use, bytes](const VulkanFrameImage* released) {
+        delete released;
+        --in_use->buffers;
+        in_use->bytes -= bytes;
+    });
+    (void) image.release();
+    ++in_use->buffers;
+    in_use->bytes += bytes;
+    return tracked;
 }
 
 }
@@ -494,8 +538,7 @@ std::shared_ptr<const FrameImage> AllocateVulkanImage(int width,int height) {
     if(width<=0 || height<=0) throw std::invalid_argument("Invalid Vulkan image dimensions");
     auto& cache=Uploads();const std::lock_guard<std::mutex> lock(cache.mutex);
     auto gpu=AllocateFrame();
-    AllocateUploadFrame(cache,width,height,gpu.get());
-    return std::make_shared<VulkanFrameImage>(gpu.get(),true);
+    return AllocateUploadImage(cache,width,height,gpu.get());
 }
 std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
     if (image.isNull()) throw std::invalid_argument("Cannot upload an empty image");
@@ -505,12 +548,16 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
     auto found = cache.entries.find(key);
     if (found != cache.entries.end()) {
         found->second.age = ++cache.clock;
+        // A pool whose images are still being drawn is not the oldest one.
+        const auto pool = cache.pools.find({image.width(), image.height()});
+        if (pool != cache.pools.end() && pool->second.frames->data == found->second.pool)
+            pool->second.age = ++cache.clock;
         return found->second.surface;
     }
     QImage rgba = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
     if (rgba.isNull()) throw std::bad_alloc();
     auto gpu = AllocateFrame();
-    AllocateUploadFrame(cache, image.width(), image.height(), gpu.get());
+    std::shared_ptr<const FrameImage> surface = AllocateUploadImage(cache, image.width(), image.height(), gpu.get());
     auto* frames = reinterpret_cast<AVHWFramesContext*>(gpu->hw_frames_ctx->data);
     if (!cache.staging) cache.staging = std::make_unique<UploadStaging>(frames->device_ref);
     try {
@@ -521,7 +568,6 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
         throw;
     }
     gpu_metrics::Record(gpu_metrics::Upload);
-    std::shared_ptr<const FrameImage> surface = std::make_shared<VulkanFrameImage>(gpu.get(), true);
 #ifdef __APPLE__
     // Cache an IOSurface-backed image, so CPU fallback uses the synchronized
     // Metal bridge instead of FFmpeg's generic MoltenVK staging-buffer readback.
@@ -547,7 +593,7 @@ void ReleaseVulkanUploads() {
     const std::lock_guard<std::mutex> lock(cache.mutex);
     cache.staging.reset();
     cache.entries.clear(); cache.bytes = 0;
-    cache.pools.clear(); cache.pool_bytes = 0;
+    cache.pools.clear();
 }
 
 }
