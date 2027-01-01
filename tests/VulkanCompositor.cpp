@@ -149,6 +149,39 @@ TEST_CASE("Dropping Vulkan pools preserves outstanding pixels", "[vulkan][memory
     CHECK(next->Materialize().pixelColor(42, 21) == QColor(Qt::blue));
 }
 
+TEST_CASE("Resizing the preview returns the old size's GPU memory", "[vulkan][memory]") {
+    if (!VulkanAvailable()) return;
+    using namespace openshot::vulkan_memory;
+    constexpr uint64_t mib = 1024 * 1024;
+    openshot::ReleaseVulkanMemory();
+    if (!QueryHeap().budget) {
+        WARN("Skipping: this driver does not report its memory budget");
+        return;
+    }
+    // Fill a cache at one size, as playback does, then drop it, as a resize does.
+    const auto play = [](int width, int height, int frames) {
+        std::vector<std::shared_ptr<const openshot::FrameImage>> cached;
+        for (int n = 0; n < frames; ++n)
+            cached.push_back(openshot::SolidVulkanImage(width, height, QColor(n % 255, 40, 90)));
+        return QueryHeap().usage;
+    };
+    const uint64_t baseline = QueryHeap().usage;
+    const uint64_t first = play(1920, 1080, 40);
+    REQUIRE(first > baseline + 200 * mib);
+    // Keep playing at other sizes. Each earlier size must be given back.
+    uint64_t peak = first;
+    for (const QSize size : {QSize(1280, 720), QSize(1600, 900), QSize(960, 540), QSize(1920, 1088)}) {
+        play(size.width(), size.height(), 40);
+        for (int n = 0; n < 300; ++n) openshot::SolidVulkanImage(size.width(), size.height(), Qt::blue);
+        peak = std::max<uint64_t>(peak, QueryHeap().usage);
+    }
+    CAPTURE(baseline / mib, first / mib, peak / mib);
+    // One size at a time, not the sum of all five (about 1 GiB here).
+    CHECK(peak < first + 150 * mib);
+    openshot::ReleaseVulkanMemory();
+    CHECK(QueryHeap().usage < baseline + 32 * mib);
+}
+
 TEST_CASE("Vulkan GPU listing reports the card OpenShot renders with", "[vulkan][hardware]") {
     if(!VulkanAvailable()) return;
     const auto active=openshot::ActiveGpuDevice();

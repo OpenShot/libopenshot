@@ -40,6 +40,8 @@ bool VulkanDeviceLost();
 /// best GPU (OPENSHOT_VULKAN_DEVICE, an index or a name, overrides it). Returns a new
 /// reference, or a negative FFmpeg error when there is no usable GPU.
 int CreateSharedVulkanDevice(AVBufferRef** output);
+/// True once the shared device exists. Never creates it.
+bool SharedVulkanDeviceCreated();
 /// A VkResult's name (e.g. "VK_ERROR_DEVICE_LOST"), for error messages.
 std::string VulkanResultName(int result);
 /// Record a failed Vulkan call; VK_ERROR_DEVICE_LOST sets VulkanDeviceLost().

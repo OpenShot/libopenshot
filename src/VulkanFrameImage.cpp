@@ -6,6 +6,7 @@
 #include "GpuDevices.h"
 #include "Logger.h"
 #include "GpuDebug.h"
+#include <vector>
 #include <map>
 #include <atomic>
 #include "VulkanCompositor.h"
@@ -94,7 +95,58 @@ void ReportExhaustion() {
                                 Logger::LevelWarning);
 }
 bool UnderPressure() { return backoff.Active(); }
+
+Heap QueryHeap(bool create_device) {
+    struct Device { VkPhysicalDevice physical = VK_NULL_HANDLE; bool reports_budget = false; };
+    static std::mutex mutex;
+    static Device device;
+    Heap heap;
+#ifndef __APPLE__
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!device.physical) {
+            // Logging must not be what starts up the graphics card.
+            if (!create_device && !SharedVulkanDeviceCreated()) return heap;
+            AVBufferRef* shared = nullptr;
+            if (VulkanDeviceLost() || CreateSharedVulkanDevice(&shared) < 0) return heap;
+            auto* context = reinterpret_cast<AVHWDeviceContext*>(shared->data);
+            device.physical = static_cast<AVVulkanDeviceContext*>(context->hwctx)->phys_dev;
+            av_buffer_unref(&shared);
+            uint32_t count = 0;
+            vkEnumerateDeviceExtensionProperties(device.physical, nullptr, &count, nullptr);
+            std::vector<VkExtensionProperties> extensions(count);
+            if (vkEnumerateDeviceExtensionProperties(device.physical, nullptr, &count, extensions.data()) == VK_SUCCESS)
+                device.reports_budget = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
+                    return std::strcmp(extension.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+                });
+        }
+    }
+    if (!device.reports_budget) return heap;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+    vkGetPhysicalDeviceMemoryProperties2(device.physical, &memory);
+    // Images live in the largest device-local heap. Drivers may add small ones.
+    VkDeviceSize largest = 0;
+    for (uint32_t i = 0; i < memory.memoryProperties.memoryHeapCount; ++i) {
+        const auto& candidate = memory.memoryProperties.memoryHeaps[i];
+        if (!(candidate.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || candidate.size <= largest) continue;
+        largest = candidate.size;
+        heap.usage = budget.heapUsage[i];
+        heap.budget = budget.heapBudget[i];
+    }
+    // GpuDebug: OPENSHOT_GPU_MEMORY_LIMIT_MB pretends the card is smaller.
+    if (const char* limit = std::getenv("OPENSHOT_GPU_MEMORY_LIMIT_MB")) {
+        const uint64_t bytes = std::strtoull(limit, nullptr, 10) * 1024 * 1024;
+        if (bytes && heap.budget) heap.budget = std::min(heap.budget, bytes);
+    }
+#endif
+    return heap;
 }
+
+}
+
+uint64_t VulkanMemoryUsedMiB() { return vulkan_memory::QueryHeap(false).usage / (1024 * 1024); }
+uint64_t VulkanMemoryBudgetMiB() { return vulkan_memory::QueryHeap(false).budget / (1024 * 1024); }
 
 bool VulkanRenderingEnabled() {
     const char* backend = std::getenv("OPENSHOT_RENDER_BACKEND");

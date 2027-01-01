@@ -12,6 +12,7 @@
 #include "VideoRenderer.h"
 #include "../VulkanFrameImage.h"
 #include "../VulkanCompositor.h"
+#include "../VulkanMemory.h"
 #include "../GpuDevices.h"
 #include "../GpuDebug.h"
 #include "../Logger.h"
@@ -597,6 +598,10 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
             throw std::runtime_error("Vulkan device lacks external memory/semaphore export");
 
         const VkDeviceSize size = VkDeviceSize(width) * height * 4;
+        // Some OpenGL drivers close the program when the card is full, so never
+        // ask them for the shared preview image unless it clearly fits.
+        if (vulkan_memory::Critical(vulkan_memory::QueryHeap(), size))
+            throw std::runtime_error("Not enough free GPU memory for the preview image");
         VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
         external.handleTypes = kMemoryHandle;
         VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};

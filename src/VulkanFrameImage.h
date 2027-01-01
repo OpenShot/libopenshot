@@ -14,6 +14,10 @@ bool VulkanRenderingEnabled();
 uint64_t VulkanFrameReadbackCount();
 /// Process-wide count of CPU images that could not be uploaded to the GPU.
 uint64_t VulkanUploadFailureCount();
+/// The graphics card memory this process uses and is allowed, in MiB. Zero
+/// before any GPU work, or when the driver does not report it.
+uint64_t VulkanMemoryUsedMiB();
+uint64_t VulkanMemoryBudgetMiB();
 #ifndef SWIG
 void RecordVulkanUploadFailure();
 #endif

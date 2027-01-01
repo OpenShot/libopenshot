@@ -205,6 +205,9 @@ bool EncoderOpens(const char* name, AVBufferRef* device, AVPixelFormat hw_format
 }
 }  // namespace
 
+namespace { std::atomic<bool> shared_device_created{false}; }
+bool SharedVulkanDeviceCreated() { return shared_device_created.load(std::memory_order_relaxed); }
+
 int CreateSharedVulkanDevice(AVBufferRef** output) {
     // All readers share one device so their surfaces can be composed without interop.
     // Keep an owning reference for the process lifetime; each caller gets its own ref.
@@ -253,6 +256,7 @@ int CreateSharedVulkanDevice(AVBufferRef** output) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(PhysicalDevice(shared.device), &props);
         Logger::Instance()->Log(std::string("Vulkan device: ") + props.deviceName, Logger::LevelInfo);
+        shared_device_created = true;
 #ifndef __APPLE__
         InstallVulkanDecodeHooks(static_cast<AVVulkanDeviceContext*>(
             reinterpret_cast<AVHWDeviceContext*>(shared.device->data)->hwctx));
