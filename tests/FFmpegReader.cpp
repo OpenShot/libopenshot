@@ -36,6 +36,7 @@
 #undef private
 #include "Exceptions.h"
 #include "MemoryBudget.h"
+#include "FrameMapper.h"
 #include "Frame.h"
 #include "Timeline.h"
 #include "Json.h"
@@ -1728,4 +1729,94 @@ TEST_CASE("Decoding returns the requested frame when no finished frame fits", "[
 		CHECK(reader.final_cache.Count() == 0);
 	}
 	reader.Close();
+}
+
+TEST_CASE("A rejected reader frame survives audio lookahead until explicit invalidation", "[memory]") {
+	struct Restore { ~Restore() { SetMemoryLimits(); } } restore;
+	SetMemoryLimits(1, 1);
+	const auto file = GENERATE("test.mp4", "piano.wav");
+	FFmpegReader reader(std::string(TEST_MEDIA_PATH) + file);
+	reader.Open();
+	auto first = reader.GetFrame(3);
+	REQUIRE(first);
+	REQUIRE(reader.GetCache()->Count() == 0);
+	CAPTURE(file, reader.last_frame, first->number);
+	CHECK(reader.last_final_video_frame == first);
+	CHECK(reader.GetFrame(3) == first);
+	SECTION("Clear") { reader.GetCache()->Clear(); }
+	SECTION("Remove") { reader.GetCache()->Remove(3); }
+	auto refreshed = reader.GetFrame(3);
+	REQUIRE(refreshed);
+	CHECK(refreshed != first);
+	reader.Close();
+}
+
+TEST_CASE("Resampling preserves audio and video without disposable frame storage", "[memory]") {
+	struct Restore { ~Restore() { SetMemoryLimits(); } } restore;
+	// Repeated requests for the next frame's first samples must not turn
+	// forward playback into repeated seeks to the start of the GOP.
+	std::vector<QImage> images;
+	std::vector<std::vector<float>> samples;
+	for (const auto limit : {0, 1}) {
+		SetMemoryLimits(limit, limit);
+		FFmpegReader reader(std::string(TEST_MEDIA_PATH) + "test.mp4");
+		FrameMapper mapper(&reader, reader.info.fps, PULLDOWN_NONE, 48000, 2, LAYOUT_STEREO);
+		mapper.Open();
+		for (int n = 1; n <= 24; ++n) {
+			auto frame = mapper.GetFrame(n);
+			REQUIRE(frame);
+			REQUIRE(frame->number == n);
+			REQUIRE(frame->GetAudioSamplesCount() > 0);
+			REQUIRE(frame->GetAudioChannelsCount() == 2);
+			if (!limit) images.push_back(frame->GetImage()->copy());
+			else CHECK(*frame->GetImage() == images.at(n - 1));
+			for (int channel = 0; channel < 2; ++channel) {
+				auto* data = frame->GetAudioSamples(channel);
+				auto count = frame->GetAudioSamplesCount();
+				if (!limit) samples.emplace_back(data, data + count);
+				else {
+					const auto& expected = samples.at(2 * (n - 1) + channel);
+					REQUIRE(expected.size() == size_t(count));
+					CHECK(std::equal(expected.begin(), expected.end(), data));
+				}
+			}
+		}
+		if (limit) {
+			CHECK(reader.GetCache()->Count() == 0);
+			CHECK(mapper.GetCache()->Count() == 0);
+		}
+		mapper.Close();
+	}
+}
+
+TEST_CASE("Pending pictures wait for delayed audio even when no finished frames fit", "[memory]") {
+	struct Restore { ~Restore() { SetMemoryLimits(); } } restore;
+	SetMemoryLimits(1, 1);
+	FFmpegReader reader("pending-audio", DurationStrategy::VideoPreferred, false);
+	reader.info.has_video = reader.info.has_audio = true;
+	reader.info.width = reader.info.height = 16;
+	reader.info.fps = Fraction(30, 1);
+	reader.info.sample_rate = 48000;
+	reader.info.channels = 1;
+	reader.info.channel_layout = LAYOUT_MONO;
+	reader.packet_status.reset(false);
+	reader.pts_offset_seconds = reader.audio_pts_seconds = 0.0;
+	reader.video_pts_seconds = 0.8;
+	for (int n = 1; n <= 24; ++n)
+		reader.CreateFrame(n)->AddColor(16, 16, "#112233");
+	CHECK_FALSE(reader.CheckWorkingFrames(24));
+	REQUIRE(reader.working_cache.Count() == 24);
+	reader.audio_pts_seconds = 1.2;
+	for (int n = 1; n <= 24; ++n) {
+		const float value = n / 32.0f;
+		auto pending = reader.working_cache.GetFrame(n);
+		REQUIRE(pending);
+		pending->AddAudio(true, 0, 0, &value, 1, 1.0f);
+		auto ready = reader.CheckWorkingFrames(n);
+		REQUIRE(ready == pending);
+		CHECK(ready->CheckPixel(0, 0, 17, 34, 51, 255, 0));
+		CHECK(ready->GetAudioSamples(0)[0] == value);
+	}
+	CHECK(reader.working_cache.Count() == 0);
+	CHECK(reader.final_cache.Count() == 0);
 }

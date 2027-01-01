@@ -1629,7 +1629,15 @@ std::shared_ptr<Frame> FFmpegReader::GetFrame(int64_t requested_frame) {
 			// Debug output
 			Logger::Instance()->AppendDebugMethod("FFmpegReader::GetFrame", "returned cached frame on 2nd look", requested_frame);
 		} else {
-			// Frame is not in cache
+			// Audio resampling can read one frame ahead. The picture for the
+			// next request is then already held for gap filling. Reuse only
+			// that exact frame after budget eviction, never after a Clear or
+			// Remove, seek, or decoder reset. No extra surface is pinned.
+			if (requested_frame == last_frame && last_final_video_frame
+				&& last_final_video_frame->number == requested_frame
+				&& final_cache.DroppedNewest())
+				return last_final_video_frame;
+
 			// Reset seek count
 			seek_count = 0;
 
@@ -3614,6 +3622,15 @@ std::shared_ptr<Frame> FFmpegReader::CheckWorkingFrames(int64_t requested_frame)
 	std::vector<std::shared_ptr<openshot::Frame>> working_frames = working_cache.GetFrames();
 	std::vector<std::shared_ptr<openshot::Frame>>::iterator working_itr;
 
+	// The requested frame can be queued before earlier packets arrive.
+	// Finish in presentation order so an older frame cannot replace the
+	// requested one as the decoder's last complete picture.
+	const auto earlier = [](const std::shared_ptr<Frame>& a, const std::shared_ptr<Frame>& b) {
+		return a->number < b->number;
+	};
+	if (!std::is_sorted(working_frames.begin(), working_frames.end(), earlier))
+		std::sort(working_frames.begin(), working_frames.end(), earlier);
+
 	// Loop through all working queue frames (sorted by frame #)
 	for(working_itr = working_frames.begin(); working_itr != working_frames.end(); ++working_itr)
 	{
@@ -3825,7 +3842,9 @@ std::shared_ptr<Frame> FFmpegReader::CheckWorkingFrames(int64_t requested_frame)
 				// A tight cache can evict the requested frame within this batch.
 				if (f->number == requested_frame) result = f;
 				final_cache.Add(f);
-				if (f->has_image_data) {
+				// Audio-only readers also need one completed frame for resampling.
+				// Keep the previous real picture across gaps in video streams.
+				if (f->has_image_data || !info.has_video) {
 					last_final_video_frame = f;
 				}
 

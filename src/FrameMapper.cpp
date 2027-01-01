@@ -515,6 +515,13 @@ std::shared_ptr<Frame> FrameMapper::GetFrame(int64_t requested_frame)
 
 		// Get the mapped frame
 		MappedFrame mapped = GetMappedFrame(frame_number);
+		// At e.g. 24 -> 30 fps the first samples can belong to the
+		// previous picture. Read that tail before advancing the decoder.
+		// With no disposable cache a backwards request would force a seek.
+		std::shared_ptr<Frame> audio_start;
+		if (is_increasing && info.has_audio && mapped.Samples.total > 0
+			&& mapped.Samples.frame_start + 1 == mapped.Odd.Frame)
+			audio_start = GetOrCreateFrame(mapped.Samples.frame_start);
 		std::shared_ptr<Frame> mapped_frame = GetOrCreateFrame(mapped.Odd.Frame);
 
 		// Get # of channels in the actual frame
@@ -645,7 +652,12 @@ std::shared_ptr<Frame> FrameMapper::GetFrame(int64_t requested_frame)
 			// number of original samples on this frame
 			std::shared_ptr<Frame> original_frame = mapped_frame;
 			if (starting_frame != original_frame->number) {
-				original_frame = GetOrCreateFrame(starting_frame);
+				if (audio_start && starting_frame == audio_start->number)
+					original_frame = audio_start;
+				else if (even_frame && starting_frame == even_frame->number)
+					original_frame = even_frame;
+				else
+					original_frame = GetOrCreateFrame(starting_frame);
 			}
 
 			int original_samples = original_frame->GetAudioSamplesCount();

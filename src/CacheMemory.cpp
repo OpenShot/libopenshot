@@ -157,6 +157,12 @@ int64_t CacheMemory::GetBytes()
 	return total_bytes;
 }
 
+bool CacheMemory::DroppedNewest()
+{
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
+	return dropped_newest;
+}
+
 // Remove a specific frame
 void CacheMemory::Remove(int64_t frame_number)
 {
@@ -194,6 +200,7 @@ void CacheMemory::Remove(int64_t start_frame_number, int64_t end_frame_number)
 	}
 
 	if (!working) CleanUp();
+	dropped_newest = false;
 	// Needs range processing (since cache has changed)
 	needs_range_processing = true;
 }
@@ -231,6 +238,7 @@ void CacheMemory::Clear()
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	memory::Forget(this);
+	dropped_newest = false;
 	frames.clear();
 	frame_numbers.clear();
 	frame_numbers.shrink_to_fit();
@@ -277,6 +285,7 @@ void CacheMemory::CleanUp()
 	}
 	const auto keep = memory::Reserve(this, weight, costs, max_bytes > 0 ? max_bytes : 0,
 	                                  gpu_metrics::Exporting());
+	dropped_newest = keep == 0;
 	if (keep == frame_numbers.size()) return;
 	while (frame_numbers.size() > keep) {
 		frames.erase(frame_numbers.back());

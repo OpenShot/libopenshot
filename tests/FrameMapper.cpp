@@ -939,3 +939,34 @@ TEST_CASE( "SampleRange", "[libopenshot][framemapper]")
 	CHECK(Samples.sample_end == 1469);
 	CHECK(Samples.total == total_samples);
 }
+
+TEST_CASE("Forward 24 to 30 fps mapping reads audio tails before advancing video", "[framemapper][memory]") {
+	struct Source : DummyReader {
+		std::vector<int64_t> requests;
+		Source() : DummyReader(Fraction(24, 1), 16, 16, 48000, 2, 2.0) {
+			info.has_audio = true;
+		}
+		std::shared_ptr<Frame> GetFrame(int64_t number) override {
+			requests.push_back(number);
+			auto frame = std::make_shared<Frame>(number, 16, 16, "#000000", 2000, 2);
+			frame->SampleRate(48000);
+			frame->ChannelsLayout(LAYOUT_STEREO);
+			std::vector<float> samples(2000, number / 32.0f);
+			for (int ch = 0; ch < 2; ++ch)
+				frame->AddAudio(true, ch, 0, samples.data(), 2000, 1.0f);
+			return frame;
+		}
+	} reader;
+	FrameMapper mapper(&reader, Fraction(30, 1), PULLDOWN_NONE, 48000, 2, LAYOUT_STEREO);
+	mapper.Open();
+	for (int n = 1; n <= 15; ++n) {
+		auto frame = mapper.GetFrame(n);
+		REQUIRE(frame);
+		REQUIRE(frame->GetAudioSamplesCount() == 1600);
+		const auto* audio = frame->GetAudioSamples(0);
+		for (int i : {0, 399, 400, 799, 800, 1199, 1200, 1599})
+			CHECK(audio[i] == (1 + ((n - 1) * 1600 + i) / 2000) / 32.0f);
+	}
+	CHECK(std::is_sorted(reader.requests.begin(), reader.requests.end()));
+	mapper.Close();
+}
