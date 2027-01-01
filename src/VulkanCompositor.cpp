@@ -94,6 +94,10 @@ struct OutputPools {
 // unloading, and freeing Vulkan frames from a static destructor crashes it.
 OutputPools& SharedPools(){ static auto* pools=new OutputPools; return *pools; }
 constexpr VkImageUsageFlags kOutputUsage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+// Output allocations of other sizes before an unused pool is let go. Sizes in
+// steady use (a preview plus a few clip or effect sizes) are asked for far
+// more often than this.
+constexpr uint64_t kIdlePoolUses=240;
 // Returns a new reference the caller must release.
 AVBufferRef* OutputPool(AVBufferRef* device_ref,int w,int h,bool encode_nv12){
     auto& shared=SharedPools();
@@ -124,6 +128,15 @@ AVBufferRef* OutputPool(AVBufferRef* device_ref,int w,int h,bool encode_nv12){
             [](const auto& a,const auto& b){return a.second.used<b.second.used;});
         av_buffer_unref(&oldest->second.frames);
         shared.pools.erase(oldest);
+    }
+    // A pool keeps every image it ever handed out, ready for reuse. After the
+    // preview is resized or another project is opened, the old size is never
+    // asked for again, so let go of pools that have sat unused for a while.
+    for(auto item=shared.pools.begin();item!=shared.pools.end();) {
+        if(shared.clock-item->second.used>kIdlePoolUses) {
+            av_buffer_unref(&item->second.frames);
+            item=shared.pools.erase(item);
+        } else ++item;
     }
     AVBufferRef* ref=av_buffer_ref(pool);
     if(!ref) throw std::bad_alloc();
@@ -538,6 +551,10 @@ public:
         }
         // Retire before locking inputs: releasing the last imported surface can
         // wait on that frame's synchronization mutex.
+        // Finished work must not keep its frames: one leftover frame holds its
+        // whole pool in memory after the preview has moved to another size.
+        for(auto& finished:ring)
+            if(finished.busy && vkGetFenceStatus(device,finished.fence)==VK_SUCCESS) Retire(finished);
         Slot& slot=ring[next_slot];
         next_slot=(next_slot+1)%kSlots;
         Retire(slot);
@@ -723,6 +740,17 @@ public:
     }
 };
 }
+namespace {
+// Holds one thread's pipelines. Destroying a pipeline waits for its GPU work
+// and frees GPU objects, which crashes inside the driver once the process is
+// exiting, so at that point they are left for the operating system.
+template<class T> struct ThreadPipelines {
+    T value;
+    ~ThreadPipelines(){ if(VulkanProcessExiting()) new T(std::move(value)); }
+};
+struct CachedPipeline { std::unique_ptr<Pipeline> pipeline; uint64_t used; };
+thread_local ThreadPipelines<std::map<AVHWDeviceContext*,CachedPipeline>> render_pipelines;
+}
 static std::shared_ptr<const FrameImage> RenderImage(std::shared_ptr<const FrameImage> source,
     std::shared_ptr<const FrameImage> background,int width,int height,const QTransform& matrix,double opacity,const QColor& clear,bool high_quality,
     const EffectParameters* effect,const color::SourceColor* source_color=nullptr){
@@ -734,8 +762,7 @@ static std::shared_ptr<const FrameImage> RenderImage(std::shared_ptr<const Frame
     using Key=AVHWDeviceContext*;
     // Output dimensions are push constants, not pipeline state. Animated crop
     // resizing must reuse the pipeline rather than compile one per frame size.
-    struct CachedPipeline { std::unique_ptr<Pipeline> pipeline; uint64_t used; };
-    thread_local std::map<Key,CachedPipeline> cache;
+    auto& cache=render_pipelines.value;
     thread_local uint64_t clock=0;
     const Key requested=fc->device_ctx;
     auto found=cache.find(requested);
@@ -1428,7 +1455,7 @@ std::shared_ptr<const FrameImage> DistortVulkanImage(std::shared_ptr<const Frame
 }
 namespace {
 // Its ring slots keep recent NV12 frames, which NVENC export maps into CUDA.
-thread_local std::unique_ptr<Pipeline> nv12_pipeline;
+thread_local ThreadPipelines<std::unique_ptr<Pipeline>> nv12_pipelines;
 thread_local AVHWDeviceContext* nv12_key=nullptr;
 }
 std::shared_ptr<const FrameImage> ConvertVulkanToNV12(std::shared_ptr<const FrameImage> source, const AVFrame* target) {
@@ -1438,6 +1465,7 @@ std::shared_ptr<const FrameImage> ConvertVulkanToNV12(std::shared_ptr<const Fram
     if(frame->width%2 || frame->height%2) throw std::invalid_argument("NV12 export requires even dimensions");
     auto* fc=reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
     const auto requested=fc->device_ctx;
+    auto& nv12_pipeline=nv12_pipelines.value;
     if(!nv12_pipeline || nv12_key!=requested){
         nv12_pipeline=std::make_unique<Pipeline>(fc->device_ref,true);
         nv12_key=requested;
@@ -1449,7 +1477,10 @@ uint64_t VulkanPipelineCreationCount() { return pipeline_creations.load(std::mem
 
 void ReleaseVulkanMemory() {
     // Free CUDA-mapped NV12 frames while CUDA is loaded, not at process exit.
-    nv12_pipeline.reset();
+    nv12_pipelines.value.reset();
+    // This thread's finished renders still hold their last frames, and each
+    // held frame keeps its whole pool in memory.
+    render_pipelines.value.clear();
     ReleaseVulkanUploads();
 #ifdef __APPLE__
     ReleaseMacVulkanPools();
