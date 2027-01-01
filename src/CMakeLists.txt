@@ -79,6 +79,7 @@ set(OPENSHOT_SOURCES
   FrameScope.cpp
   FrameMapper.cpp
   MemoryTrim.cpp
+  MemoryBudget.cpp
   Json.cpp
   KeyFrame.cpp
   OpenShotVersion.cpp

@@ -94,6 +94,7 @@ endif()
 set(SWIG_MODULE_pyopenshot_EXTRA_DEPS
   "${PROJECT_SOURCE_DIR}/src/GpuDevices.h"
   "${PROJECT_SOURCE_DIR}/src/GpuMetrics.h"
+  "${PROJECT_SOURCE_DIR}/src/MemoryBudget.h"
   "${PROJECT_SOURCE_DIR}/src/Timeline.h"
   "${PROJECT_SOURCE_DIR}/src/FFmpegWriter.h"
   "${PROJECT_SOURCE_DIR}/src/Qt/VulkanOpenGLPresenter.h")

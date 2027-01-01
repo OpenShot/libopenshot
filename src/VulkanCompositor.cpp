@@ -5,6 +5,7 @@
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
 #include "VulkanMemory.h"
+#include "MemoryBudget.h"
 #include "ColorManagement.h"
 #include "MeshWarp.h"
 #ifdef __APPLE__
@@ -86,7 +87,7 @@ constexpr int kSlots=4;
 // its last frame is released.
 struct OutputPools {
     std::mutex mutex;
-    struct Entry { AVBufferRef* frames=nullptr; uint64_t used=0; };
+    struct Entry { AVBufferRef* frames=nullptr; uint64_t used=0, peak=0; };
     std::map<std::tuple<AVHWDeviceContext*,int,int,bool>,Entry> pools;
     uint64_t clock=0;
 };
@@ -121,25 +122,28 @@ AVBufferRef* OutputPool(AVBufferRef* device_ref,int w,int h,bool encode_nv12){
         }
         pool=frames;
     }
-    // Resizing effects can produce a new size every frame. Keep retained pools
-    // bounded; frames still in use retain their own references to evicted pools.
-    while(shared.pools.size()>16) {
+    // FFmpeg retains returned buffers. Context references approximate the
+    // high-water count (including this request); alignment is driver-specific.
+    const uint64_t pixels=uint64_t(w)*h;
+    const uint64_t bytes=encode_nv12 ? pixels*3/2 : pixels*4;
+    entry.peak=std::max(entry.peak,bytes*av_buffer_get_ref_count(pool));
+    AVBufferRef* ref=av_buffer_ref(pool);
+    if(!ref) throw std::bad_alloc();
+    // The caller retains its reference even when a single pool is too large
+    // to keep. Outstanding images stay valid until their users release them.
+    uint64_t retained=0;
+    for(const auto& item:shared.pools) retained+=item.second.peak;
+    const auto allowance=memory::ReservePool(memory::Pool::Output,retained);
+    while(!shared.pools.empty()) {
         auto oldest=std::min_element(shared.pools.begin(),shared.pools.end(),
             [](const auto& a,const auto& b){return a.second.used<b.second.used;});
+        if(shared.pools.size()<=16 && retained<=allowance &&
+           shared.clock-oldest->second.used<=kIdlePoolUses) break;
+        retained-=oldest->second.peak;
         av_buffer_unref(&oldest->second.frames);
         shared.pools.erase(oldest);
     }
-    // A pool keeps every image it ever handed out, ready for reuse. After the
-    // preview is resized or another project is opened, the old size is never
-    // asked for again, so let go of pools that have sat unused for a while.
-    for(auto item=shared.pools.begin();item!=shared.pools.end();) {
-        if(shared.clock-item->second.used>kIdlePoolUses) {
-            av_buffer_unref(&item->second.frames);
-            item=shared.pools.erase(item);
-        } else ++item;
-    }
-    AVBufferRef* ref=av_buffer_ref(pool);
-    if(!ref) throw std::bad_alloc();
+    if(retained<allowance) memory::ReservePool(memory::Pool::Output,retained);
     return ref;
 }
 // Shared across dependent compute submissions. Only small parameter tables are
@@ -1493,6 +1497,7 @@ void vulkan_memory::DropOutputPools() {
     const std::lock_guard<std::mutex> lock(shared.mutex);
     for(auto& item:shared.pools) av_buffer_unref(&item.second.frames);
     shared.pools.clear();
+    memory::ReservePool(memory::Pool::Output,0);
 }
 
 }

@@ -11,11 +11,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include <memory>
+#include <thread>
+#include <array>
 #include <QDir>
 
 #include "openshot_catch.h"
 
 #include "CacheMemory.h"
+#include "MemoryBudget.h"
+#include "GpuMetrics.h"
 #include "Frame.h"
 #include "Json.h"
 
@@ -366,4 +370,99 @@ TEST_CASE( "JSON", "[libopenshot][cachememory]" )
 	CHECK((int)c.JsonValue()["ranges"].size() == 1);
 	CHECK(c.JsonValue()["version"].asString() == "5");
 
+}
+
+namespace {
+struct RestoreLimits {
+	~RestoreLimits() { SetMemoryLimits(); }
+};
+std::shared_ptr<Frame> PixelFrame(int number) {
+	auto frame = std::make_shared<Frame>();
+	frame->number = number;
+	frame->AddColor(32, 32, "red");
+	return frame;
+}
+}
+
+TEST_CASE("Shared RAM limit overrides the local floor and follows changing demand", "[memory]") {
+	RestoreLimits restore;
+	CacheMemory first, second;
+	const auto bytes = PixelFrame(0)->GetBytes();
+	REQUIRE(bytes > 0);
+	SetMemoryLimits(4 * bytes);
+	for (int i = 1; i <= 5; ++i) first.Add(PixelFrame(i));
+	CHECK(first.Count() == 4);
+	CHECK_FALSE(first.Contains(1));
+	second.Add(PixelFrame(1));
+	first.Add(PixelFrame(6));
+	second.Add(PixelFrame(2));
+	second.Add(PixelFrame(3));
+	CHECK(first.Count() == 2);
+	CHECK(second.Count() == 2);
+	CHECK(stringToJson(MemorySnapshot())["ram_cached"].asInt64() == 4 * bytes);
+	second.Clear();
+	first.Add(PixelFrame(7));
+	CHECK(first.Count() == 3);
+	SetMemoryLimits(bytes);
+	REQUIRE(first.GetFrame(7));
+	CHECK(first.Count() == 1);
+	first.Remove(7);
+	CHECK(stringToJson(MemorySnapshot())["ram_cached"].asInt64() == 0);
+}
+
+TEST_CASE("Export reduces retention only inside the rendering scope", "[memory]") {
+	CacheMemory cache;
+	{
+		gpu_metrics::Scope export_work(true);
+		for (int i = 1; i <= 8; ++i) cache.Add(PixelFrame(i));
+		CHECK(cache.Count() == 4);
+	}
+	cache.Add(PixelFrame(9));
+	CHECK(cache.Count() == 5);
+}
+
+TEST_CASE("Memory budgets preserve headroom and respect explicit ceilings", "[memory]") {
+	const uint64_t mib = 1024 * 1024;
+	CHECK(memory::Budget({1024*mib, 100*mib}, 300*mib, 0) == 0);
+	CHECK(memory::Budget({1024*mib, 512*mib}, 0, 0) == 192*mib);
+	CHECK(memory::Budget({1024*mib, 512*mib}, 0, 16*mib) == 16*mib);
+	CHECK(memory::Budget({1024*mib, 512*mib}, 0, 900*mib) == 192*mib);
+}
+
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+TEST_CASE("Shared GPU ceiling counts surfaces without materializing images", "[memory]") {
+	RestoreLimits restore;
+	SetMemoryLimits(0, 2048);
+	CacheMemory cache;
+	auto surface = std::make_shared<CacheTestSurface>();
+	for (int i = 1; i <= 4; ++i) {
+		auto frame = std::make_shared<Frame>();
+		frame->number = i;
+		frame->AddDeferredImage(surface);
+		cache.Add(frame);
+	}
+	CHECK(cache.Count() == 2);
+	CHECK(stringToJson(MemorySnapshot())["gpu_cached"].asInt64() == 2048);
+	CHECK(surface->reads == 0);
+}
+#endif
+
+TEST_CASE("Concurrent caches share a single RAM allowance", "[memory]") {
+	RestoreLimits restore;
+	const auto limit = PixelFrame(0)->GetBytes() * 16;
+	SetMemoryLimits(limit);
+	std::array<CacheMemory, 4> caches;
+	std::vector<std::thread> workers;
+	for (auto& cache : caches) {
+		workers.emplace_back([&cache] {
+			for (int i = 0; i < 100; ++i)
+				cache.Add(PixelFrame(i));
+		});
+	}
+	for (auto& worker : workers) worker.join();
+	int64_t total = 0;
+	for (auto& cache : caches) total += cache.GetBytes();
+	CHECK(total > 0);
+	CHECK(total <= limit);
+	CHECK(stringToJson(MemorySnapshot())["ram_cached"].asInt64() == total);
 }

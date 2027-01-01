@@ -11,9 +11,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "CacheMemory.h"
+#include <algorithm>
 #include "Exceptions.h"
 #include "Frame.h"
 #include "MemoryTrim.h"
+#include "MemoryBudget.h"
+#include "GpuMetrics.h"
 
 using namespace std;
 using namespace openshot;
@@ -52,9 +55,10 @@ void CacheMemory::Add(std::shared_ptr<Frame> frame)
 
 	// Freshen frame if it already exists
 	if (frames.count(frame_number))
-		// Move frame to front of queue
+	{
 		Touch(frame_number);
-
+		if (!working && memory::Due(this)) CleanUp();
+	}
 	else
 	{
 		// Add frame to queue and map
@@ -73,11 +77,8 @@ bool CacheMemory::Contains(int64_t frame_number) {
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
-	if (frames.count(frame_number) > 0) {
-		return true;
-	} else {
-		return false;
-	}
+	if (!working && !frames.empty() && memory::Due(this)) CleanUp();
+	return frames.count(frame_number) > 0;
 }
 
 // Get a frame from the cache (or NULL shared_ptr if no frame is found)
@@ -86,7 +87,8 @@ std::shared_ptr<Frame> CacheMemory::GetFrame(int64_t frame_number)
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
-	// Does frame exists in cache?
+	// Recheck hot caches even during playback served entirely from hits.
+	if (!working && !frames.empty() && memory::Due(this)) CleanUp();
 	if (frames.count(frame_number))
 		// return the Frame object
 		return frames[frame_number];
@@ -102,12 +104,13 @@ std::vector<std::shared_ptr<openshot::Frame>> CacheMemory::GetFrames()
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
+	if (!working && !frames.empty() && memory::Due(this)) CleanUp();
 	std::vector<std::shared_ptr<openshot::Frame>> all_frames;
 	std::vector<int64_t>::iterator itr_ordered;
 	for(itr_ordered = ordered_frame_numbers.begin(); itr_ordered != ordered_frame_numbers.end(); ++itr_ordered)
 	{
 		int64_t frame_number = *itr_ordered;
-		all_frames.push_back(GetFrame(frame_number));
+		all_frames.push_back(frames.at(frame_number));
 	}
 
 	return all_frames;
@@ -190,6 +193,7 @@ void CacheMemory::Remove(int64_t start_frame_number, int64_t end_frame_number)
 			itr_ordered++;
 	}
 
+	if (!working) CleanUp();
 	// Needs range processing (since cache has changed)
 	needs_range_processing = true;
 }
@@ -226,6 +230,7 @@ void CacheMemory::Clear()
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
+	memory::Forget(this);
 	frames.clear();
 	frame_numbers.clear();
 	frame_numbers.shrink_to_fit();
@@ -242,6 +247,7 @@ int64_t CacheMemory::Count()
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
+	if (!working && !frames.empty() && memory::Due(this)) CleanUp();
 	// Return the number of frames in the cache
 	return frames.size();
 }
@@ -249,35 +255,38 @@ int64_t CacheMemory::Count()
 // Clean up cached frames that exceed the number in our max_bytes variable
 void CacheMemory::CleanUp()
 {
-	// Do we auto clean up?
-	if (max_bytes > 0)
-	{
-		// Create a scoped lock, to protect the cache from multiple threads
-		const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
-
-		size_t retained_frames = 20;
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-		// A CPU-oriented twenty-frame floor can pin gigabytes of GPU memory
-		// across reader, mapper and timeline caches. Honor byte budgets for
-		// caches holding hardware surfaces while retaining the newest frame.
-		for (const auto& entry : frames) {
-			if (entry.second->GetDeferredImage()) {
-				retained_frames = 1;
-				break;
-			}
-		}
-#endif
-		while (GetBytes() > max_bytes && frame_numbers.size() > retained_frames)
-		{
-			// Get the oldest frame number.
-			int64_t frame_to_remove = frame_numbers.back();
-
-			// Remove frame_number and frame
-			Remove(frame_to_remove);
-		}
+	// Working frames still need audio/video pairing. Only their original
+	// local safety limit applies, never the disposable retention budget.
+	if (working) {
+		while (max_bytes > 0 && frame_numbers.size() > 20 && GetBytes() > max_bytes)
+			Remove(frame_numbers.back());
+		return;
 	}
+	if (frames.empty()) {
+		memory::Forget(this);
+		return;
+	}
+	// Frames can acquire CPU pixels and audio after insertion. Measure them
+	// outside the manager lock, without reading back hardware surfaces.
+	std::vector<memory::Bytes> costs;
+	costs.reserve(frame_numbers.size());
+	for (auto number : frame_numbers) {
+		int64_t ram, gpu;
+		frames.at(number)->GetMemoryBytes(ram, gpu);
+		costs.push_back({uint64_t(ram), uint64_t(gpu)});
+	}
+	const auto keep = memory::Reserve(this, weight, costs, max_bytes > 0 ? max_bytes : 0,
+	                                  gpu_metrics::Exporting());
+	if (keep == frame_numbers.size()) return;
+	while (frame_numbers.size() > keep) {
+		frames.erase(frame_numbers.back());
+		frame_numbers.pop_back();
+	}
+	auto& order = ordered_frame_numbers;
+	order.erase(std::remove_if(order.begin(), order.end(),
+		[this](int64_t n) { return !frames.count(n); }), order.end());
+	needs_range_processing = true;
 }
-
 
 // Generate JSON string of this object
 std::string CacheMemory::Json() {

@@ -43,7 +43,7 @@ void DropOutputPools();
 
 // The graphics card's main memory heap as the driver reports it for this
 // process. A zero budget means the driver does not say.
-struct Heap { uint64_t usage = 0, budget = 0; };
+struct Heap { uint64_t usage = 0, budget = 0; bool unified = false; };
 Heap QueryHeap(bool create_device = true);
 
 // Memory to leave unused. The OpenGL preview, the driver itself and anything

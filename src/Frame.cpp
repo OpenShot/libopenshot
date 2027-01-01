@@ -390,25 +390,23 @@ juce::AudioBuffer<float> *Frame::GetAudioSampleBuffer()
 // Get the size in bytes of this frame (rough estimate)
 int64_t Frame::GetBytes()
 {
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-	const std::lock_guard<std::recursive_mutex> lock(addingImageMutex);
-#endif
-	int64_t total_bytes = 0;
-	if (image) {
-		total_bytes += static_cast<int64_t>(
-			width * height * sizeof(char) * 4);
-	}
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-	if (deferred_image)
-		total_bytes += deferred_image->GetBytes();
-#endif
-	if (audio) {
-		// approximate audio size (sample rate / 24 fps)
-		total_bytes += (sample_rate / 24.0) * sizeof(float);
-	}
+	int64_t ram, gpu;
+	GetMemoryBytes(ram, gpu);
+	return ram + gpu;
+}
 
-	// return size of this frame
-	return total_bytes;
+void Frame::GetMemoryBytes(int64_t& ram, int64_t& gpu)
+{
+	ram = gpu = 0;
+	{
+		const std::lock_guard<std::recursive_mutex> lock(addingImageMutex);
+		if (image) ram = int64_t(image->bytesPerLine()) * image->height();
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+		if (deferred_image) gpu = deferred_image->GetBytes();
+#endif
+	}
+	const std::lock_guard<std::recursive_mutex> lock(addingAudioMutex);
+	if (audio) ram += int64_t(audio->getNumSamples()) * audio->getNumChannels() * sizeof(float);
 }
 
 // Get pixel data (as packets)

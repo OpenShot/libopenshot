@@ -129,6 +129,7 @@ FFmpegReader::FFmpegReader(const std::string &path, DurationStrategy duration_st
 	// Init cache
 	const int init_working_cache_frames = std::max(Settings::Instance()->CACHE_MIN_FRAMES, OPEN_MP_NUM_PROCESSORS * 4);
 	const int init_final_cache_frames = std::max(Settings::Instance()->CACHE_MIN_FRAMES, OPEN_MP_NUM_PROCESSORS * 4);
+	working_cache.working = true; // Unpaired audio/video is in flight, not disposable.
 	working_cache.SetMaxBytesFromInfo(init_working_cache_frames, info.width, info.height, info.sample_rate, info.channels);
 	final_cache.SetMaxBytesFromInfo(init_final_cache_frames, info.width, info.height, info.sample_rate, info.channels);
 
@@ -1021,16 +1022,6 @@ void FFmpegReader::Open() {
 			const int64_t audio_frame_bytes = samples_per_frame * info.channels * static_cast<int64_t>(sizeof(float));
 			final_cache.SetMaxBytes(final_cache_frames * audio_frame_bytes);
 		}
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-		if (hw_de_on && hw_de_supported) {
-			// Full-resolution hardware images consume device memory, not RAM.
-			// Bound each reader cache independently of FPS/thread-count heuristics.
-			constexpr int64_t gpu_cache_bytes = 256LL * 1024 * 1024;
-			// Pending video/audio frames cannot be evicted before they are paired.
-			// Keep the existing working-cache budget; bound finalized images below.
-			final_cache.SetMaxBytes(std::min(final_cache.GetMaxBytes(), gpu_cache_bytes));
-		}
-#endif
 
 		// Scan PTS for any offsets (i.e. non-zero starting streams). At least 1 stream must start at zero timestamp.
 		// This method allows us to shift timestamps to ensure at least 1 stream is starting at zero.
@@ -1681,16 +1672,17 @@ std::shared_ptr<Frame> FFmpegReader::ReadStream(int64_t requested_frame) {
 	// Debug output
 	Logger::Instance()->AppendDebugMethod("FFmpegReader::ReadStream", "requested_frame", requested_frame);
 
+	std::shared_ptr<Frame> ready;
 	// Loop through the stream until the correct frame is found
 	while (true) {
 		// Check if working frames are 'finished'
 		if (!is_seeking) {
 			// Check for final frames
-			CheckWorkingFrames(requested_frame);
+			ready = CheckWorkingFrames(requested_frame);
 		}
 
 		// Check if requested 'final' frame is available (and break out of loop if found)
-		bool is_cache_found = (final_cache.GetFrame(requested_frame) != NULL);
+		bool is_cache_found = ready || (final_cache.GetFrame(requested_frame) != NULL);
 		if (is_cache_found) {
 			break;
 		}
@@ -1822,9 +1814,10 @@ std::shared_ptr<Frame> FFmpegReader::ReadStream(int64_t requested_frame) {
 	}
 	if (packet_status.end_of_file) {
 		// Mark any other working frames as 'finished'
-		CheckWorkingFrames(requested_frame);
+		if (auto ready = CheckWorkingFrames(requested_frame)) return ready;
 	}
 
+	if (ready) return ready;
 	// Return requested frame (if found)
 	std::shared_ptr<Frame> frame = final_cache.GetFrame(requested_frame);
 	if (frame)
@@ -3611,7 +3604,8 @@ bool FFmpegReader::IsPartialFrame(int64_t requested_frame) {
 }
 
 // Check the working queue, and move finished frames to the finished queue
-void FFmpegReader::CheckWorkingFrames(int64_t requested_frame) {
+std::shared_ptr<Frame> FFmpegReader::CheckWorkingFrames(int64_t requested_frame) {
+	std::shared_ptr<Frame> result;
 
 	// Prevent async calls to the following code
 	const std::lock_guard<std::recursive_mutex> lock(getFrameMutex);
@@ -3828,6 +3822,8 @@ void FFmpegReader::CheckWorkingFrames(int64_t requested_frame) {
 
 			if (!is_seek_trash) {
 				// Move frame to final cache
+				// A tight cache can evict the requested frame within this batch.
+				if (f->number == requested_frame) result = f;
 				final_cache.Add(f);
 				if (f->has_image_data) {
 					last_final_video_frame = f;
@@ -3849,6 +3845,7 @@ void FFmpegReader::CheckWorkingFrames(int64_t requested_frame) {
 	// Clear vector of frames
 	working_frames.clear();
 	working_frames.shrink_to_fit();
+	return result;
 }
 
 // Check for the correct frames per second (FPS) value by scanning the 1st few seconds of video packets.

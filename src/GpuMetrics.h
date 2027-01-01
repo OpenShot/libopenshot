@@ -35,6 +35,7 @@ public:
     explicit Reason(const char* name);
     ~Reason();
 };
+bool Exporting();
 void Record(Event event);
 void RecordRender(const Frame& frame);
 /// Mark a measured writer request, including one served from the timeline cache.

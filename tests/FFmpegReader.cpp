@@ -35,6 +35,7 @@
 #include "FFmpegReader.h"
 #undef private
 #include "Exceptions.h"
+#include "MemoryBudget.h"
 #include "Frame.h"
 #include "Timeline.h"
 #include "Json.h"
@@ -1712,4 +1713,19 @@ TEST_CASE( "Decoding AV1 Video", "[libopenshot][ffmpegreader]" )
 	} catch (const InvalidFile & e) {
 		// Ignore older FFmpeg versions which don't support AV1
 	}
+}
+
+TEST_CASE("Decoding returns the requested frame when no finished frame fits", "[memory]") {
+	struct Restore { ~Restore() { SetMemoryLimits(); } } restore;
+	SetMemoryLimits(1, 1);
+	FFmpegReader reader(std::string(TEST_MEDIA_PATH) + "test.mp4");
+	reader.Open();
+	for (int number : {1, 2, 3, 20, 5}) {
+		auto frame = reader.GetFrame(number);
+		REQUIRE(frame);
+		CHECK(frame->number == number);
+		CHECK(frame->has_image_data);
+		CHECK(reader.final_cache.Count() == 0);
+	}
+	reader.Close();
 }

@@ -33,6 +33,10 @@ namespace openshot {
 
 		/// Clean up cached frames that exceed the max number of bytes
 		void CleanUp();
+		int weight = 1;
+		bool working = false;
+		friend class Timeline;
+		friend class FFmpegReader;
 
 	public:
 		/// Default constructor, no max bytes

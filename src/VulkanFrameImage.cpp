@@ -3,6 +3,7 @@
 #include "GpuMetrics.h"
 #include "VulkanFrameImage.h"
 #include "VulkanMemory.h"
+#include "MemoryBudget.h"
 #include "GpuDevices.h"
 #include "Logger.h"
 #include "GpuDebug.h"
@@ -97,7 +98,7 @@ void ReportExhaustion() {
 bool UnderPressure() { return backoff.Active(); }
 
 Heap QueryHeap(bool create_device) {
-    struct Device { VkPhysicalDevice physical = VK_NULL_HANDLE; bool reports_budget = false; };
+    struct Device { VkPhysicalDevice physical = VK_NULL_HANDLE; bool reports_budget = false, unified = false; };
     static std::mutex mutex;
     static Device device;
     Heap heap;
@@ -111,6 +112,10 @@ Heap QueryHeap(bool create_device) {
             if (VulkanDeviceLost() || CreateSharedVulkanDevice(&shared) < 0) return heap;
             auto* context = reinterpret_cast<AVHWDeviceContext*>(shared->data);
             device.physical = static_cast<AVVulkanDeviceContext*>(context->hwctx)->phys_dev;
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(device.physical, &properties);
+            device.unified = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+                             properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
             av_buffer_unref(&shared);
             uint32_t count = 0;
             vkEnumerateDeviceExtensionProperties(device.physical, nullptr, &count, nullptr);
@@ -121,6 +126,7 @@ Heap QueryHeap(bool create_device) {
                 });
         }
     }
+    heap.unified = device.unified;
     if (!device.reports_budget) return heap;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
@@ -139,6 +145,8 @@ Heap QueryHeap(bool create_device) {
         const uint64_t bytes = std::strtoull(limit, nullptr, 10) * 1024 * 1024;
         if (bytes && heap.budget) heap.budget = std::min(heap.budget, bytes);
     }
+#elif defined(__arm64__) || defined(__aarch64__)
+    heap.unified = true;
 #endif
     return heap;
 }
@@ -533,6 +541,19 @@ void RetireOldestUploadPool(UploadCache& cache) {
     RetireUploadPool(cache, std::min_element(cache.pools.begin(), cache.pools.end(),
         [](const auto& a, const auto& b) { return a.second.age < b.second.age; }));
 }
+// Entries reference the same buffers as their pools, so charge them once.
+void TrimUploads(UploadCache& cache) {
+    uint64_t retained = 0;
+    for (const auto& item : cache.pools) retained += item.second.bytes;
+    const auto allowance = memory::ReservePool(memory::Pool::Upload, retained);
+    while (retained > allowance) {
+        const auto oldest = std::min_element(cache.pools.begin(), cache.pools.end(),
+            [](const auto& a, const auto& b) { return a.second.age < b.second.age; });
+        retained -= oldest->second.bytes;
+        RetireUploadPool(cache, oldest);
+    }
+    if (retained < allowance) memory::ReservePool(memory::Pool::Upload, retained);
+}
 AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
     auto found = cache.pools.find({width, height});
     if (found != cache.pools.end()) {
@@ -582,6 +603,7 @@ std::shared_ptr<const VulkanFrameImage> AllocateUploadImage(UploadCache& cache, 
     (void) image.release();
     ++in_use->buffers;
     in_use->bytes += bytes;
+    TrimUploads(cache);
     return tracked;
 }
 
@@ -596,6 +618,7 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
     if (image.isNull()) throw std::invalid_argument("Cannot upload an empty image");
     auto& cache = Uploads();
     const std::lock_guard<std::mutex> lock(cache.mutex);
+    TrimUploads(cache);
     const auto key = image.cacheKey();
     auto found = cache.entries.find(key);
     if (found != cache.entries.end()) {
@@ -646,6 +669,7 @@ void ReleaseVulkanUploads() {
     cache.staging.reset();
     cache.entries.clear(); cache.bytes = 0;
     cache.pools.clear();
+    memory::ReservePool(memory::Pool::Upload, 0);
 }
 
 }

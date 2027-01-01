@@ -15,9 +15,11 @@
 #include "Frame.h"
 #include "QtUtilities.h"
 
+#include <algorithm>
 #include <sstream>
 #include <Qt>
 #include <QString>
+#include <QStorageInfo>
 #include <QTextStream>
 
 using namespace std;
@@ -99,6 +101,12 @@ void CacheDisk::Add(std::shared_ptr<Frame> frame)
 
 	else
 	{
+		// Keep a filesystem reserve even for an explicitly unlimited disk cache.
+		const QStorageInfo storage(path.absolutePath());
+		if (storage.isValid() && storage.isReady() && storage.bytesAvailable() >= 0) {
+			const qint64 reserve = std::min<qint64>(256LL << 20, storage.bytesTotal() / 20);
+			if (storage.bytesAvailable() <= reserve + frame->GetBytes()) return;
+		}
 		// Add frame to queue and map
 		frames[frame_number] = frame_number;
 		frame_numbers.push_front(frame_number);

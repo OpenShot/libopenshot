@@ -23,9 +23,13 @@ const char* names[] = {"decode_gpu", "decode_cpu", "image_sources", "render_gpu"
                        "readbacks", "uploads", "encode_gpu", "encode_cpu", "upload_failures"};
 const char* reasons[] = {"Effect", "Transform", "Composite", "Encoder", "Other"};
 }
+static thread_local bool exporting_work = false;
+bool Exporting() { return current && exporting_work; }
+
 Scope::Scope(bool exporting) : previous(current), exceptions(std::uncaught_exceptions()) {
     if (!current) {
         counters = std::atomic_load(&sessions[exporting ? 1 : 0]);
+        exporting_work = exporting;
         current = this;
     }
 }

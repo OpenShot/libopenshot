@@ -56,9 +56,6 @@ FrameMapper::FrameMapper(ReaderBase *reader, Fraction target, PulldownType targe
 	// Adjust cache size based on size of frame and audio
 	const int initial_cache_frames = std::max(Settings::Instance()->CACHE_MIN_FRAMES, OPEN_MP_NUM_PROCESSORS);
 	final_cache.SetMaxBytesFromInfo(initial_cache_frames, info.width, info.height, info.sample_rate, info.channels);
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-	final_cache.SetMaxBytes(std::min<int64_t>(final_cache.GetMaxBytes(), 128LL * 1024 * 1024));
-#endif
 }
 
 // Destructor
@@ -541,6 +538,7 @@ std::shared_ptr<Frame> FrameMapper::GetFrame(int64_t requested_frame)
 			info.fps.num == reader->info.fps.num &&
 			info.fps.den == reader->info.fps.den) {
 				// Add original frame to cache, and skip the rest (for performance reasons)
+				if (frame_number == requested_frame) final_frame = mapped_frame;
 				final_cache.Add(mapped_frame);
 				continue;
 		}
@@ -708,12 +706,13 @@ std::shared_ptr<Frame> FrameMapper::GetFrame(int64_t requested_frame)
 			ResampleMappedAudio(frame, mapped.Odd.Frame);
 
 		// Add frame to final cache
+		if (frame_number == requested_frame) final_frame = frame;
 		final_cache.Add(frame);
 
 	} // for loop
 
 	// Return processed openshot::Frame
-	return final_cache.GetFrame(requested_frame);
+	return final_frame;
 }
 
 void FrameMapper::PrintMapping(std::ostream* out)
@@ -885,9 +884,6 @@ void FrameMapper::ChangeMapping(Fraction target_fps, PulldownType target_pulldow
 	// Adjust cache size based on size of frame and audio
 	const int reset_cache_frames = std::max(Settings::Instance()->CACHE_MIN_FRAMES, OPEN_MP_NUM_PROCESSORS * 4);
 	final_cache.SetMaxBytesFromInfo(reset_cache_frames, info.width, info.height, info.sample_rate, info.channels);
-#ifdef OPENSHOT_ENABLE_GPU_FRAME
-	final_cache.SetMaxBytes(std::min<int64_t>(final_cache.GetMaxBytes(), 128LL * 1024 * 1024));
-#endif
 
 	// Deallocate resample buffer
 	if (avr) {

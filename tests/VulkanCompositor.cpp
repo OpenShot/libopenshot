@@ -8,6 +8,7 @@
 #include "openshot_catch.h"
 #include "VulkanCompositor.h"
 #include "VulkanMemory.h"
+#include "MemoryBudget.h"
 #include "VulkanQueue.h"
 #include "VulkanFrameImage.h"
 #include "VulkanEncodeConverter.h"
@@ -138,6 +139,22 @@ void EnsureVulkanTestApplication() {
     static int argc=1;static char name[]="vulkan-effects";static char* argv[]={name,nullptr};
     if(!QGuiApplication::instance()) VulkanTestApplication()=std::make_unique<QGuiApplication>(argc,argv);
 }
+TEST_CASE("Tiny GPU retention limits preserve outstanding uploads and outputs", "[vulkan][memory]") {
+    if (!VulkanAvailable()) return;
+    struct Restore {
+        ~Restore() { openshot::SetMemoryLimits(); openshot::ReleaseVulkanMemory(); }
+    } restore;
+    openshot::ReleaseVulkanMemory();
+    openshot::SetMemoryLimits(0, 1);
+    QImage image(128, 64, QImage::Format_RGBA8888_Premultiplied);
+    image.fill(Qt::green);
+    auto uploaded = openshot::UploadVulkanImage(image);
+    auto rendered = openshot::SolidVulkanImage(128, 64, Qt::red);
+    CHECK(openshot::stringToJson(openshot::MemorySnapshot())["gpu_pools"].asUInt64() == 0);
+    CHECK(uploaded->Materialize().pixelColor(42, 21) == QColor(Qt::green));
+    CHECK(rendered->Materialize().pixelColor(42, 21) == QColor(Qt::red));
+}
+
 }
 TEST_CASE("Dropping Vulkan pools preserves outstanding pixels", "[vulkan][memory]") {
     if (!VulkanAvailable()) return;

@@ -302,7 +302,7 @@ namespace openshot {
 		bool CheckSeek();
 
 		/// Check the working queue, and move finished frames to the finished queue
-		void CheckWorkingFrames(int64_t requested_frame);
+		std::shared_ptr<openshot::Frame> CheckWorkingFrames(int64_t requested_frame);
 
 		/// Convert Frame Number into Audio PTS
 		int64_t ConvertFrameToAudioPTS(int64_t frame_number);

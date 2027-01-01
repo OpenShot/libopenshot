@@ -113,6 +113,7 @@
 #include "CameraCaptureReader.h"
 #include "CacheDisk.h"
 #include "CacheMemory.h"
+#include "MemoryBudget.h"
 #include "ChunkReader.h"
 #include "ChunkWriter.h"
 #include "Clip.h"

@@ -220,6 +220,8 @@ namespace openshot
 
 		/// Get the size in bytes of this frame (rough estimate)
 		int64_t GetBytes();
+		/// Snapshot CPU and deferred surface bytes without materializing pixels.
+		void GetMemoryBytes(int64_t& ram, int64_t& gpu);
 
 		/// Get pointer to Qt QImage image object
 		std::shared_ptr<QImage> GetImage();
