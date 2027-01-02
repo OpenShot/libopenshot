@@ -46,7 +46,7 @@ bool SharedVulkanDeviceCreated();
 std::string VulkanResultName(int result);
 /// Record a failed Vulkan call; VK_ERROR_DEVICE_LOST sets VulkanDeviceLost().
 void ReportVulkanResult(int result);
-/// Whether the active Vulkan driver advertises AV1 hardware decoding.
+/// Whether FFmpeg enabled AV1 decoding on the active Vulkan device.
 bool VulkanAv1DecodeSupported();
 #endif
 }

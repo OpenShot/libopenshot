@@ -294,9 +294,18 @@ bool VulkanAv1DecodeSupported() {
     AVBufferRef* device = nullptr;
     if (!VulkanRenderingEnabled() || CreateSharedVulkanDevice(&device) < 0)
         return false;
-    const auto physical = PhysicalDevice(device);
-    const bool supported = Describe(physical).video_decode &&
-        HasExtension(physical, "VK_KHR_video_decode_av1");
+    // Older FFmpeg versions can leave AV1 disabled on a capable card.
+    // Selecting the native AV1 decoder then forces a failed first decode
+    // and a reopen with the default software decoder.
+    const auto* context = reinterpret_cast<const AVHWDeviceContext*>(device->data);
+    const auto* vk = static_cast<const AVVulkanDeviceContext*>(context->hwctx);
+    bool supported = false;
+    for (int i = 0; i < vk->nb_enabled_dev_extensions; ++i) {
+        if (std::strcmp(vk->enabled_dev_extensions[i], "VK_KHR_video_decode_av1") == 0) {
+            supported = Describe(vk->phys_dev).video_decode;
+            break;
+        }
+    }
     av_buffer_unref(&device);
     return supported;
 }

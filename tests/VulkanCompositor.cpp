@@ -219,15 +219,13 @@ TEST_CASE("Vulkan GPU listing reports the card OpenShot renders with", "[vulkan]
 }
 TEST_CASE("AV1 prefers Vulkan decoding over the default software decoder", "[vulkan][hardware][reader]") {
     if (!VulkanAvailable()) return;
-    if (!openshot::VulkanAv1DecodeSupported()) {
-        WARN("Skipping Vulkan test: no Vulkan AV1 decode extension");
-        return;
-    }
+    const bool hardware = openshot::VulkanAv1DecodeSupported();
     openshot::FFmpegReader reader(TEST_MEDIA_PATH "test_video_sync.mp4");
     reader.Open();
     auto frame = reader.GetFrame(90);
-    REQUIRE(frame->GetDeferredImage());
-    CHECK(reader.HardwareDecodeSuccessful());
+    REQUIRE(frame);
+    CHECK(bool(frame->GetDeferredImage()) == hardware);
+    CHECK(reader.HardwareDecodeSuccessful() == hardware);
     auto image = frame->GetImage();
     REQUIRE(image);
     CHECK(image->pixelColor(930, 820).red() > 250);
