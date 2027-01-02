@@ -18,45 +18,10 @@ class NativeLoggerTests(unittest.TestCase):
                    if not key.startswith(('OPENSHOT_LOG_', 'LIBOPENSHOT_LOG_'))
                    and key != 'LIBOPENSHOT_DEBUG'}
             env.update(variables, LIBOPENSHOT_LOG_FILE=str(path))
-            module_dir = env.get('OPENSHOT_TEST_MODULE_DIR')
-            if module_dir:
-                env['PYTHONPATH'] = module_dir + os.pathsep + env.get('PYTHONPATH', '')
-            if os.name == 'nt':
-                # Older MinGW Python uses PATH and ignores add_dll_directory().
-                dll_dirs = [env[key] for key in (
-                    'OPENSHOT_TEST_DLL_DIR', 'OPENSHOT_TEST_AUDIO_DLL_DIR')
-                    if env.get(key)]
-                env['PATH'] = os.pathsep.join(dll_dirs + [env.get('PATH', '')])
+            # The fresh interpreter runs with -c, outside the test script's directory.
+            env['PYTHONPATH'] = str(Path(__file__).resolve().parent) + os.pathsep + env.get('PYTHONPATH', '')
             result = subprocess.run([sys.executable, '-c', '''
-import os
-_dll_handles = []
-if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
-    # Modern Python does not search PATH for extension-module dependencies.
-    # Include the project DLLs and the dependency directories supplied by CI.
-    _dll_dirs = [os.environ.get('OPENSHOT_TEST_DLL_DIR', ''),
-                 os.environ.get('OPENSHOT_TEST_AUDIO_DLL_DIR', '')]
-    _dll_dirs.extend(os.environ.get('PATH', '').split(os.pathsep))
-    _seen = set()
-    for _directory in _dll_dirs:
-        _directory = _directory.strip('"')
-        if not _directory or not os.path.isdir(_directory):
-            continue
-        _directory = os.path.abspath(_directory)
-        _key = os.path.normcase(_directory)
-        if _key not in _seen:
-            _dll_handles.append(os.add_dll_directory(_directory))
-            _seen.add(_key)
-_project_dlls = []
-if os.name == 'nt':
-    import ctypes
-    # Select this build's project DLLs before Python can find installed copies.
-    for _variable, _name in (
-            ('OPENSHOT_TEST_AUDIO_DLL_DIR', 'libopenshot-audio.dll'),
-            ('OPENSHOT_TEST_DLL_DIR', 'libopenshot.dll')):
-        _directory = os.environ.get(_variable)
-        if _directory:
-            _project_dlls.append(ctypes.WinDLL(os.path.abspath(os.path.join(_directory, _name))))
-import openshot
+from _test_bindings import openshot
 logger = openshot.Logger.Instance()
 assert openshot.ZmqLogger is openshot.Logger
 ''' + body + '''

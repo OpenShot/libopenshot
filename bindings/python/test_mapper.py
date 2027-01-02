@@ -1,19 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Exercise the lifetime of readers borrowed by the native mapper."""
 import gc
-import os
-import sys
 import unittest
 import weakref
 
-sys.path.insert(0, os.environ["OPENSHOT_TEST_MODULE_DIR"])
-if os.name == "nt":
-    paths = [os.environ[key] for key in ("OPENSHOT_TEST_DLL_DIR", "OPENSHOT_TEST_AUDIO_DLL_DIR")]
-    os.environ["PATH"] = os.pathsep.join(paths + [os.environ["PATH"]])
-    if hasattr(os, "add_dll_directory"):
-        handles = [os.add_dll_directory(path) for path in paths]
-
-import openshot
+from _test_bindings import openshot
 
 
 class MapperTests(unittest.TestCase):
