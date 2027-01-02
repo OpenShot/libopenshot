@@ -10,6 +10,7 @@
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
+#include "PreviewCache.h"
 #include "CacheMemory.h"
 #include <algorithm>
 #include "Exceptions.h"
@@ -282,6 +283,17 @@ void CacheMemory::CleanUp()
 	if (frames.empty()) {
 		memory::Forget(this);
 		return;
+	}
+	// Keep the playhead and its contiguous playback suffix first. A probe
+	// beyond the shared allowance must not evict the frame being awaited.
+	const auto* window = memory::PreviewWindow::current;
+	if (window && window->cache == this) {
+		const auto rank = [window](int64_t n) {
+			const auto delta = (n - window->playhead) * window->direction;
+			return std::make_pair(delta < 0, delta < 0 ? -delta : delta);
+		};
+		std::sort(frame_numbers.begin(), frame_numbers.end(),
+			[&](int64_t a, int64_t b) { return rank(a) < rank(b); });
 	}
 	// Frames can acquire CPU pixels and audio after insertion. Measure them
 	// outside the manager lock, without reading back hardware surfaces.

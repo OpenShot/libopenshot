@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "PreviewCache.h"
 #include "CgroupMemory.h"
 #include "MemoryBudget.h"
 #include "Json.h"
@@ -34,6 +35,7 @@ struct Account {
     unsigned weight;
     Bytes demand;
     Clock::time_point next;
+    int64_t capacity = -1;
     uint64_t cpuShare = 0;
     std::vector<Surface> surfaces;
 };
@@ -186,6 +188,12 @@ size_t Reserve(const void* owner, unsigned weight, const std::vector<FrameCost>&
     auto& m = Global();
     std::lock_guard<std::mutex> lock(m.mutex);
     m.Refresh();
+    // Keep the observed ceiling until the next sample. A shorter window
+    // can fit without eviction, which is not evidence of more free space.
+    int64_t capacity = -1;
+    auto prior = m.caches.find(owner);
+    if (prior != m.caches.end() && prior->second.next == m.next)
+        capacity = prior->second.capacity;
     m.Remove(owner);
     unsigned cpu = weight, gpu = weight;
     const auto now = Clock::now();
@@ -231,8 +239,18 @@ size_t Reserve(const void* owner, unsigned weight, const std::vector<FrameCost>&
     }
     // Remember rejected demand for one sample so an early cache cannot
     // monopolize the entire budget indefinitely.
+    account.capacity = count < frames.size() && !exporting ? int64_t(count) : capacity;
     account.demand = count ? account.held : Bytes{frames.front().ram, frames.front().gpu};
     return count;
+}
+
+int64_t PreviewCapacity(const void* owner, int64_t local) {
+    auto& m = Global();
+    std::lock_guard<std::mutex> lock(m.mutex);
+    auto it = m.caches.find(owner);
+    if (it == m.caches.end() || it->second.capacity < 0 ||
+        Clock::now() >= std::min(m.next, it->second.next)) return local;
+    return std::min(local, it->second.capacity);
 }
 
 bool AppendCpu(const void* owner, uint64_t bytes, uint64_t local) {

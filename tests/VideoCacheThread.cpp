@@ -18,6 +18,7 @@
 
 #include "Qt/VideoCacheThread.h"
 #include "CacheMemory.h"
+#include "MemoryBudget.h"
 #include "ReaderBase.h"
 #include "Frame.h"
 #include "Settings.h"
@@ -1003,4 +1004,53 @@ TEST_CASE("cached seek remains ready while unrelated decode is blocked", "[Video
     timeline.release.set_value();
     fill.get();
     REQUIRE(blocked);
+}
+
+TEST_CASE("Shared cache pressure preserves the playback window and permits direct playback", "[VideoCacheThread][memory]") {
+    struct Restore { ~Restore() { SetMemoryLimits(); } } restore;
+    class Preview : public Timeline {
+    public:
+        std::atomic<int> calls{0};
+        Preview() : Timeline(16,16,Fraction(24,1),48000,2,LAYOUT_STEREO) {}
+        std::shared_ptr<Frame> GetFrame(int64_t n) override {
+            auto f = std::make_shared<Frame>(n,16,16,"black",0,2);
+            f->AddColor(16,16,"black");
+            GetCache()->Add(f);
+            ++calls;
+            return f;
+        }
+    } timeline;
+    const int dir = GENERATE(1, -1);
+    TestableVideoCacheThread thread;
+    thread.Reader(&timeline);
+    thread.setPlayhead(100);
+    thread.setSpeed(dir);
+    auto* cache = timeline.GetCache();
+    const int64_t bytes = 16 * 16 * 4;
+    SetMemoryLimits(bytes * 3);
+    thread.StartThread();
+    auto wait_for = [&](auto predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!predicate() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return predicate();
+    };
+    for (int i = 0; i < 12; ++i) {
+        const auto n = 100 + dir * i;
+        thread.NotifyPlaybackPosition(n);
+        REQUIRE(wait_for([&] { return thread.isReady() && cache->Contains(n) && cache->Contains(n + dir); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        REQUIRE(cache->Contains(n));
+        REQUIRE(cache->Count() <= 3);
+    }
+    SetMemoryLimits(bytes);
+    REQUIRE(wait_for([&] { return cache->Count() == 1 && thread.isReady(); }));
+    SetMemoryLimits(1);
+    REQUIRE(wait_for([&] { return cache->Count() == 0 && thread.isReady() && !thread.UsesCachedAudio(); }));
+    const auto calls = timeline.calls.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    CHECK(timeline.calls.load() <= calls + 1);
+    SetMemoryLimits(bytes * 8);
+    CHECK(wait_for([&] { return cache->Count() >= 4 && thread.isReady() && thread.UsesCachedAudio(); }));
+    thread.StopThread(-1);
 }

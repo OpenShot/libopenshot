@@ -10,6 +10,7 @@
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
+#include "PreviewCache.h"
 #include "VideoCacheThread.h"
 #include "CacheBase.h"
 #include "Exceptions.h"
@@ -545,6 +546,8 @@ namespace openshot
                 // Frame missing, fetch and add
                 try {
                     const int64_t decode_started = monotonicUs();
+                    memory::PreviewWindow window(timeline ? cache : nullptr,
+                        dir > 0 ? window_begin : window_end, dir);
                     auto framePtr = reader->GetFrame(next_frame);
                     const int64_t decode_us = monotonicUs() - decode_started;
                     // The reader may have cached a valid reusable frame itself.
@@ -563,6 +566,8 @@ namespace openshot
                         cache->Add(framePtr);
                     cached_frame_count.store(cache->Count());
                     ++fetched_this_pass;
+                    if (timeline && !cache->Contains(next_frame))
+                        return false; // Recompute the window before fetching more.
                 }
                 catch (const OutOfBoundsFrame&) {
                     break;
@@ -664,9 +669,13 @@ namespace openshot
                 bytes_per_frame = std::max(estimated_frame_bytes, observed_frame_bytes);
             }
             const int64_t max_bytes = cache->GetMaxBytes();
-            const int64_t capacity = (max_bytes > 0 && bytes_per_frame > 0)
+            const int64_t local_capacity = (max_bytes > 0 && bytes_per_frame > 0)
                 ? std::min<int64_t>(max_bytes / bytes_per_frame, settings->VIDEO_CACHE_MAX_FRAMES)
                 : 0;
+            // Count reconciles expired budgets before consulting the observed
+            // limit. Zero uses the existing direct video and audio path.
+            cache->Count();
+            const int64_t capacity = memory::PreviewCapacity(cache, local_capacity);
             const int64_t ahead_count = std::max<int64_t>(0, std::min<int64_t>(capacity - 1, static_cast<int64_t>(capacity * settings->VIDEO_CACHE_PERCENT_AHEAD)));
             int64_t window_begin, window_end;
             computeWindowBounds(playhead, dir, ahead_count, timeline_end, window_begin, window_end);
