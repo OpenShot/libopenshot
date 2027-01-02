@@ -21,6 +21,7 @@
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "VulkanCompositor.h"
 #include "VulkanFrameImage.h"
+#include "VulkanMemory.h"
 #include <QTextLayout>
 #include <QGlyphRun>
 #include <QRawFont>
@@ -1692,6 +1693,9 @@ std::shared_ptr<const VulkanFrameImage> VulkanSource(const std::shared_ptr<Frame
         auto uploaded = UploadVulkanImage(*frame->GetImage());
         frame->AddDeferredImage(uploaded);
         return std::dynamic_pointer_cast<const VulkanFrameImage>(uploaded);
+    } catch (const vulkan_memory::InsufficientSpace&) {
+        // An intentional CPU layer is not a failed transfer.
+        return {};
     } catch (const std::exception& error) {
         // Log the first failure and then every 100th, so repeats stay visible
         // without flooding the log; the total is in VulkanUploadFailureCount().

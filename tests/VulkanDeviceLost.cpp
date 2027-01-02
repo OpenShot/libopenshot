@@ -5,6 +5,9 @@
 #include "FFmpegReader.h"
 #include "GpuDevices.h"
 #include "VulkanMemory.h"
+#include "GpuMetrics.h"
+#include "Json.h"
+#include <QByteArray>
 #include "VulkanFrameImage.h"
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -99,4 +102,71 @@ TEST_CASE("Readback retries only recoverable allocation failures once", "[vulkan
     CHECK(releases == 2);
     CHECK(Readback([&] { ++calls; return AVERROR(ENOMEM); }, [] { return false; }) == AVERROR(ENOMEM));
     CHECK(calls == 2);
+}
+
+TEST_CASE("GPU reservations leave space for other workers and the display", "[vulkan][memory]") {
+    using namespace openshot::vulkan_memory;
+    constexpr uint64_t mib = 1024 * 1024;
+    // Two 128 MiB operations fit individually but not concurrently on the
+    // smaller card. A driver with no budget must still be usable.
+    CHECK(Fits({1700*mib, 2048*mib}, 0, 128*mib));
+    CHECK_FALSE(Fits({1700*mib, 2048*mib}, 128*mib, 128*mib));
+    CHECK(Fits({1700*mib, 16384*mib}, 128*mib, 128*mib));
+    CHECK(Fits({500*mib, 0}, 128*mib, 128*mib));
+    CHECK_FALSE(Fits({512*mib, 256*mib}, 0, 1));
+    CHECK_FALSE(Fits({0, 512*mib}, UINT64_MAX, 1));
+}
+
+TEST_CASE("Temporary heap pressure preserves Vulkan decode position and recovers", "[vulkan][memory]") {
+    using namespace openshot;
+    using namespace openshot::vulkan_memory;
+    if (!VulkanRenderingEnabled() || !QueryHeap().budget)
+        SKIP("Requires a Vulkan device reporting its heap budget");
+    FFmpegReader reader(TEST_MEDIA_PATH "sintel_trailer-720p.mp4");
+    reader.Open();
+    if (!reader.GetFrame(1)->GetDeferredImage())
+        SKIP("Requires hardware video decode");
+    struct Restore {
+        QByteArray value = qgetenv("OPENSHOT_GPU_MEMORY_LIMIT_MB");
+        ~Restore() {
+            if (value.isNull()) qunsetenv("OPENSHOT_GPU_MEMORY_LIMIT_MB");
+            else qputenv("OPENSHOT_GPU_MEMORY_LIMIT_MB", value);
+        }
+    };
+    const auto refused = DeniedAllocations();
+    ResetGpuMetrics();
+    {
+        Restore restore;
+        REQUIRE(qputenv("OPENSHOT_GPU_MEMORY_LIMIT_MB", "1"));
+        REQUIRE(QueryHeap().budget == 1024 * 1024);
+        CHECK_THROWS_AS(Reservation(2*1024*1024), InsufficientSpace);
+        CHECK(PendingBytes() == 0);
+        gpu_metrics::Scope scope(false);
+        for (int n = 2; n <= 36; ++n) {
+            auto frame = reader.GetFrame(n);
+            REQUIRE(frame);
+            REQUIRE(frame->number == n);
+            REQUIRE(frame->GetAudioSamplesCount() > 0);
+            if (n == 36) {
+                CHECK_FALSE(frame->GetDeferredImage());
+                CHECK(frame->GetImage()->width() == 1280);
+            }
+        }
+        CHECK(VulkanRenderingEnabled());
+        CHECK(reader.HardwareDecodeSuccessful());
+    }
+    CHECK(DeniedAllocations() > refused + 1);
+    const auto stats = stringToJson(GpuMetricsSnapshot());
+    CHECK(stats["decode_cpu"].asInt() == 0);
+    CHECK(stats["decode_gpu"].asInt() > 0);
+    CHECK(stats["decode_gpu"].asInt() < 60);
+    CHECK(stats["readbacks"].asInt() > 0);
+    for (int n = 37; n <= 60; ++n) {
+        auto frame = reader.GetFrame(n);
+        REQUIRE(frame);
+        REQUIRE(frame->number == n);
+        if (n == 60) CHECK(frame->GetDeferredImage());
+    }
+    reader.Close();
+    CHECK(PendingBytes() == 0);
 }

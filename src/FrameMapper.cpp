@@ -22,6 +22,7 @@
 #include "Logger.h"
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "VulkanFrameImage.h"
+#include "VulkanMemory.h"
 #include "VulkanCompositor.h"
 #endif
 
@@ -579,6 +580,8 @@ std::shared_ptr<Frame> FrameMapper::GetFrame(int64_t requested_frame)
             auto odd=surface(odd_frame),even=mixed?surface(even_frame):nullptr;
             auto image=mixed?WeaveVulkanImages(odd,even):odd;
             if(image){frame->AddDeferredImage(image);resident=true;}
+        } catch(const vulkan_memory::InsufficientSpace&) {
+            // Use the original fields below, without changing the decoder.
         } catch(const std::exception& error) {
             Logger::Instance()->Log(std::string("Vulkan frame mapping CPU fallback: ")+error.what());
         }

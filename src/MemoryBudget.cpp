@@ -41,14 +41,23 @@ struct Manager {
     bool unified = false;
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
     bool deviceSeen = false;
+    uint64_t denials = 0;
+    Clock::time_point lastPressure{};
 #endif
     Clock::time_point next{};
 
     void Refresh() {
         const auto now = Clock::now();
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
-        // CPU frames often arrive before Vulkan starts. Don't spend the first
-        // two seconds treating integrated graphics as independent memory.
+        // Refresh after a refused allocation, but avoid polling the OS
+        // for every frame when the heap remains tight.
+        const auto refused = vulkan_memory::DeniedAllocations();
+        if (refused != denials && now - lastPressure >= std::chrono::milliseconds(100)) {
+            lastPressure = now;
+            denials = refused;
+            next = {};
+        }
+        // CPU frames may arrive before the first Vulkan allocation.
         if (!deviceSeen && SharedVulkanDeviceCreated()) {
             deviceSeen = true;
             next = {};
@@ -59,6 +68,8 @@ struct Manager {
         ram = SystemRam();
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
         const auto heap = vulkan_memory::QueryHeap(false);
+        if (heap.budget && !vulkan_memory::Fits(heap, 0, heap.budget / 10))
+            next = now + std::chrono::milliseconds(100);
         unified = heap.unified;
         graphics = {heap.budget, heap.budget - std::min(heap.usage, heap.budget)};
 #endif
@@ -202,7 +213,7 @@ bool Due(const void* owner) {
     auto& m = Global();
     std::lock_guard<std::mutex> lock(m.mutex);
     auto it = m.caches.find(owner);
-    return it != m.caches.end() && Clock::now() >= it->second.next;
+    return it != m.caches.end() && Clock::now() >= std::min(m.next, it->second.next);
 }
 
 uint64_t ReservePool(Pool pool, uint64_t requested) {
@@ -234,6 +245,10 @@ std::string MemorySnapshot() {
     Json::Value root;
     root["ram_total"] = Json::UInt64(m.ram.total);
     root["ram_available"] = Json::UInt64(m.ram.free);
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+    root["gpu_pending"] = Json::UInt64(vulkan_memory::PendingBytes());
+    root["gpu_refusals"] = Json::UInt64(vulkan_memory::DeniedAllocations());
+#endif
     root["gpu_budget"] = Json::UInt64(m.graphics.total);
     root["gpu_available"] = Json::UInt64(m.graphics.free);
     root["ram_cap"] = Json::UInt64(m.caps.ram);

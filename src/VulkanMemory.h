@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <cstdint>
 extern "C" {
 #include <libavutil/error.h>
@@ -57,6 +58,32 @@ inline uint64_t Headroom(uint64_t budget) {
 inline bool Critical(Heap heap, uint64_t required = 0) {
     return Exhausted(heap.usage + Headroom(heap.budget) / 2, heap.budget, required);
 }
+
+// Keep decoder references and presentation alive when an optional surface
+// would consume the last of the heap. Unknown budgets use driver errors.
+inline bool Fits(Heap heap, uint64_t pending, uint64_t bytes) {
+    if (!heap.budget) return true;
+    const auto reserve = std::min(Headroom(heap.budget) / 2, heap.budget / 5);
+    const auto available = heap.budget - std::min(heap.budget, heap.usage);
+    return available >= reserve && pending <= available - reserve
+        && bytes <= available - reserve - pending;
+}
+class InsufficientSpace : public std::runtime_error {
+public:
+    InsufficientSpace() : std::runtime_error("Vulkan allocation would consume reserved memory") {}
+};
+// Only covers the gap between checking the shared heap and allocating.
+// Once the driver owns the allocation its usage is reflected by QueryHeap.
+class Reservation {
+    uint64_t bytes;
+public:
+    explicit Reservation(uint64_t required);
+    ~Reservation();
+    Reservation(const Reservation&) = delete;
+    Reservation& operator=(const Reservation&) = delete;
+};
+uint64_t DeniedAllocations();
+uint64_t PendingBytes();
 
 // Only retry allocation failures. The caller must supply a fresh destination
 // and retain the same source for the whole operation.

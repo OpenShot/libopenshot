@@ -5,6 +5,7 @@
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
 #include "VulkanMemory.h"
+#include "Logger.h"
 #include "MemoryBudget.h"
 #include "ColorManagement.h"
 #include "MeshWarp.h"
@@ -71,9 +72,14 @@ bool AppendMemoryBudget(std::ostream& detail,VkPhysicalDevice device,uint64_t re
     vkGetPhysicalDeviceMemoryProperties2(device,&memory);
     constexpr VkDeviceSize mib=1024*1024;
     bool exhausted=false;
+    VkDeviceSize largest=0;
     for(uint32_t i=0;i<memory.memoryProperties.memoryHeapCount;++i){
         if(!(memory.memoryProperties.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-        exhausted |= vulkan_memory::Exhausted(budget.heapUsage[i],budget.heapBudget[i],required);
+        // A small, unrelated device-local heap can be full on discrete GPUs.
+        if(memory.memoryProperties.memoryHeaps[i].size>largest){
+            largest=memory.memoryProperties.memoryHeaps[i].size;
+            exhausted=vulkan_memory::Exhausted(budget.heapUsage[i],budget.heapBudget[i],required);
+        }
         detail << ", heap" << i << "_usage=" << budget.heapUsage[i]/mib
                << "MiB, heap" << i << "_budget=" << budget.heapBudget[i]/mib << "MiB";
     }
@@ -193,6 +199,8 @@ std::shared_ptr<EffectWork> NewEffectWork(const std::shared_ptr<const FrameImage
     if(type==UINT32_MAX) throw std::runtime_error("No Vulkan effect buffer memory");
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     allocation.allocationSize=requirements.size;allocation.memoryTypeIndex=type;
+    vulkan_memory::Reservation reserve(
+        memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? requirements.size : 0);
     VkCheck(vkAllocateMemory(work->device,&allocation,nullptr,&work->memory),"Allocate effect scratch buffer");
     VkCheck(vkBindBufferMemory(work->device,work->buffer,work->memory,0),"Bind effect scratch buffer");
     if(!parameters.empty()) {
@@ -308,6 +316,8 @@ class Pipeline {
         b.coherent=memory.memoryTypes[type].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize=requirements.size; allocation.memoryTypeIndex=type;
+        vulkan_memory::Reservation reserve(
+            memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? requirements.size : 0);
         VkCheck(vkAllocateMemory(device,&allocation,nullptr,&b.memory),"Allocate shader buffer");
         VkCheck(vkBindBufferMemory(device,b.buffer,b.memory,0),"Bind shader buffer");
         if(required&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
@@ -455,6 +465,8 @@ public:
 #ifdef __APPLE__
             output.reset(AllocateMacVulkanFrame(device_ref,width,height,encode_nv12));
 #else
+            const uint64_t output_pixels=uint64_t(width)*height;
+            vulkan_memory::Reservation reserve(encode_nv12 ? output_pixels*3/2 : output_pixels*4);
             AVBufferRef* pool=OutputPool(device_ref,width,height,encode_nv12);
             const int allocated=av_hwframe_get_buffer(pool,output.get(),0);
             std::string operation="Allocate compositor output";
@@ -475,6 +487,9 @@ public:
                     // Keep live frames and the current submission intact. Only
                     // drop pool ownership, never reset the running pipeline.
                     vulkan_memory::DropOutputPools();
+                    av_buffer_unref(&pool);
+                    Logger::Instance()->Log(detail.str()+"]",Logger::LevelWarning);
+                    throw vulkan_memory::InsufficientSpace();
                 }
                 detail << ']';
                 operation=detail.str();

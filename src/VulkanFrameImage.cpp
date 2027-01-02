@@ -92,10 +92,35 @@ namespace vulkan_memory {
 static Backoff backoff;
 void ReportExhaustion() {
     if (backoff.Start())
-        Logger::Instance()->Log("Vulkan memory budget exhausted. Pausing GPU processing for five seconds",
+        Logger::Instance()->Log("Vulkan heap exhausted. Reclaiming pools and limiting allocations",
                                 Logger::LevelWarning);
 }
 bool UnderPressure() { return backoff.Active(); }
+
+namespace {
+std::mutex admission;
+std::atomic<uint64_t> pending{0}, denied{0};
+}
+uint64_t DeniedAllocations() { return denied.load(); }
+uint64_t PendingBytes() { return pending.load(); }
+
+Reservation::Reservation(uint64_t required) : bytes(required) {
+    if (!bytes) return;
+    // Serialize check + charge only, never the allocation or a pool lock.
+    std::lock_guard<std::mutex> lock(admission);
+    // A concurrent allocation can finish while the driver is queried.
+    // Include its reservation even if its charge is released meanwhile.
+    const auto outstanding = pending.load();
+    const auto heap = QueryHeap(false);
+    if (!Fits(heap, outstanding, bytes) || (!heap.budget && UnderPressure())) {
+        ++denied;
+        throw InsufficientSpace();
+    }
+    pending += bytes;
+}
+Reservation::~Reservation() {
+    if (bytes) pending -= bytes;
+}
 
 Heap QueryHeap(bool create_device) {
     struct Device { VkPhysicalDevice physical = VK_NULL_HANDLE; bool reports_budget = false, unified = false; };
@@ -159,7 +184,7 @@ uint64_t VulkanMemoryBudgetMiB() { return vulkan_memory::QueryHeap(false).budget
 bool VulkanRenderingEnabled() {
     const char* backend = std::getenv("OPENSHOT_RENDER_BACKEND");
     return !(backend && std::strcmp(backend, "cpu") == 0) && !VulkanDeviceLost() &&
-           !vulkan_memory::UnderPressure() && LoadVulkan();
+           LoadVulkan();
 }
 struct VulkanFrameImage::Impl {
     OwnedFrame frame;
@@ -387,6 +412,8 @@ class UploadStaging {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = type;
+        vulkan_memory::Reservation reserve(
+            properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? requirements.size : 0);
         CheckResult(vkAllocateMemory(vk->act_dev, &allocation, nullptr, &memory), "Allocate upload staging memory");
         CheckResult(vkBindBufferMemory(vk->act_dev, buffer, memory, 0), "Bind upload staging memory");
         CheckResult(vkMapMemory(vk->act_dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped), "Map upload staging memory");
@@ -541,18 +568,27 @@ void RetireOldestUploadPool(UploadCache& cache) {
     RetireUploadPool(cache, std::min_element(cache.pools.begin(), cache.pools.end(),
         [](const auto& a, const auto& b) { return a.second.age < b.second.age; }));
 }
-// Entries reference the same buffers as their pools, so charge them once.
-void TrimUploads(UploadCache& cache) {
-    uint64_t retained = 0;
-    for (const auto& item : cache.pools) retained += item.second.bytes;
-    const auto allowance = memory::ReservePool(memory::Pool::Upload, retained);
-    while (retained > allowance) {
-        const auto oldest = std::min_element(cache.pools.begin(), cache.pools.end(),
-            [](const auto& a, const auto& b) { return a.second.age < b.second.age; });
-        retained -= oldest->second.bytes;
-        RetireUploadPool(cache, oldest);
+// Only spare buffers and the upload cache's own image references are
+// disposable. Charging the entire pool would retire it repeatedly while
+// playback still holds its frames, without reclaiming those frames.
+uint64_t RetainedUploads(const UploadCache& cache) {
+    uint64_t bytes = cache.bytes;
+    for (const auto& item : cache.pools) {
+        const auto& pool = item.second;
+        // Another thread can return a buffer to FFmpeg just before it
+        // decrements in_use. A concurrent reuse must not wrap below zero.
+        bytes += std::max<int64_t>(0, pool.bytes - pool.in_use->bytes.load());
     }
-    if (retained < allowance) memory::ReservePool(memory::Pool::Upload, retained);
+    return bytes;
+}
+void TrimUploads(UploadCache& cache) {
+    auto retained = RetainedUploads(cache);
+    const auto allowance = memory::ReservePool(memory::Pool::Upload, retained);
+    while (retained > allowance && !cache.pools.empty()) {
+        RetireOldestUploadPool(cache);
+        retained = RetainedUploads(cache);
+    }
+    if (retained != allowance) memory::ReservePool(memory::Pool::Upload, retained);
 }
 AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
     auto found = cache.pools.find({width, height});
@@ -588,7 +624,11 @@ AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
 // Allocates a pooled GPU image and returns it with its use recorded, so the
 // pool knows which of its buffers are spare.
 std::shared_ptr<const VulkanFrameImage> AllocateUploadImage(UploadCache& cache, int width, int height, AVFrame* frame) {
-    Check(av_hwframe_get_buffer(UploadPool(cache, width, height), frame, 0), "Allocate uploaded image");
+    auto* context = UploadPool(cache, width, height);
+    {
+        vulkan_memory::Reservation reserve(uint64_t(width) * height * 4);
+        Check(av_hwframe_get_buffer(context, frame, 0), "Allocate uploaded image");
+    }
     auto& pool = cache.pools.at({width, height});
     auto image = std::make_unique<VulkanFrameImage>(frame, true);
     const int64_t bytes = image->GetBytes();
@@ -660,6 +700,7 @@ std::shared_ptr<const FrameImage> UploadVulkanImage(const QImage& image) {
         }
         cache.entries.emplace(key, UploadCache::Entry{surface, size, ++cache.clock, gpu->hw_frames_ctx->data});
         cache.bytes += size;
+        TrimUploads(cache);
     }
     return surface;
 }

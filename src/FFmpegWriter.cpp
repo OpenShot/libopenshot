@@ -36,6 +36,7 @@
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
+#include "VulkanMemory.h"
 #include "VulkanCompositor.h"
 #include "VulkanEncodeConverter.h"
 #ifdef __APPLE__
@@ -2836,6 +2837,10 @@ void FFmpegWriter::process_video_packet(std::shared_ptr<Frame> frame) {
 						: "Vulkan export: GPU transfer to NVENC", Logger::LevelInfo);
 				}
 				return;
+			} catch (const vulkan_memory::InsufficientSpace&) {
+				// Use the CPU upload path for this frame only. The encoder
+				// and its timeline stay open for the next request.
+				av_frame_free(&encoded);
 			} catch (const std::exception& error) {
 				av_frame_free(&encoded);
 				// Interop only touches the temporary scaled/NV12 surfaces. The readback

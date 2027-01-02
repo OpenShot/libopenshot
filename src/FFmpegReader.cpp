@@ -1614,10 +1614,9 @@ std::shared_ptr<Frame> FFmpegReader::GetFrame(int64_t requested_frame) {
 #endif
 
 #if USE_HW_ACCEL && defined(OPENSHOT_ENABLE_GPU_FRAME)
-		// Drain active decoders too. Otherwise they keep allocating surfaces
-		// even after the compositor has moved new work to the CPU.
-		if (hw_de_on && !force_sw_decode && (VulkanDeviceLost() ||
-				(hw_de_supported && vulkan_memory::UnderPressure()))) {
+		// A refused render allocation is not a lost decoder. Preserve its
+		// position and reference pictures across transient heap pressure.
+		if (hw_de_on && !force_sw_decode && VulkanDeviceLost()) {
 			hw_decode_failed = true;
 			ReopenWithoutHardwareDecode(requested_frame);
 		}
@@ -2582,6 +2581,22 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 			pFrame = nullptr;
 			video_pts_seconds = (double(video_pts) * info.video_timebase.ToDouble()) + pts_offset_seconds;
 			return;
+		} catch (const vulkan_memory::InsufficientSpace&) {
+			// Convert the already-decoded picture in software. Never reopen or
+			// seek on a reservation refusal. The next picture can use Vulkan.
+			vulkan_memory::DropOutputPools();
+			AVFrame* host = av_frame_alloc();
+			if (!host || av_hwframe_transfer_data(host, pFrame, 0) < 0
+				|| av_frame_copy_props(host, pFrame) < 0) {
+				av_frame_free(&host);
+				RemoveAVFrame(pFrame);
+				hw_decode_failed = hw_decode_hard_failure = true;
+				return;
+			}
+			gpu_metrics::Record(gpu_metrics::Readback);
+			RemoveAVFrame(pFrame);
+			pFrame = host;
+			src_pix_fmt = NormalizeDeprecatedPixFmt(static_cast<AVPixelFormat>(host->format), src_full_range);
 		} catch (const std::exception& error) {
 			Logger::Instance()->Log(std::string("Vulkan processing failed; retrying software decode: ") + error.what(), Logger::LevelWarning);
 			hw_decode_failed = true;

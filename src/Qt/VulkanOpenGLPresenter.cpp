@@ -637,7 +637,10 @@ struct VulkanOpenGLPresenter::Impl : QObject, FramePresenter {
         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exportInfo};
         allocate.allocationSize = requirements.memoryRequirements.size;
         allocate.memoryTypeIndex = memoryType;
-        check(vkAllocateMemory(target.device, &allocate, nullptr, &target.memory), "Allocate presentation memory");
+        {
+            vulkan_memory::Reservation reserve(allocate.allocationSize);
+            check(vkAllocateMemory(target.device, &allocate, nullptr, &target.memory), "Allocate presentation memory");
+        }
         check(vkBindBufferMemory(target.device, target.pixels, target.memory, 0), "Bind presentation memory");
         if (GpuDebug()) {
             const auto& type = memoryProperties.memoryTypes[memoryType];
