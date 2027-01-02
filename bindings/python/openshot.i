@@ -517,6 +517,15 @@ static int openshot_swig_is_qwidget(PyObject *obj) {
 %include "Fraction.h"
 %include "Frame.h"
 %include "FrameScope.h"
+// FrameMapper borrows its source, including when Close runs in the
+// destructor. Keep Python-owned readers alive for the same lifetime.
+%pythonappend openshot::FrameMapper::FrameMapper %{
+    self._source_reader = args[0]
+%}
+%pythonappend openshot::FrameMapper::Reader %{
+    if args:
+        self._source_reader = args[0]
+%}
 %include "FrameMapper.h"
 %include "PlayerBase.h"
 %include "Point.h"
