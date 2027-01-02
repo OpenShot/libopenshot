@@ -5,6 +5,9 @@
 #include "FFmpegReader.h"
 #include "GpuDevices.h"
 #include "VulkanMemory.h"
+#include "MemoryBudget.h"
+#include "PreviewCache.h"
+#include <thread>
 #include "GpuMetrics.h"
 #include "Json.h"
 #include <QByteArray>
@@ -108,6 +111,11 @@ TEST_CASE("Readback retries only recoverable allocation failures once", "[vulkan
 TEST_CASE("GPU reservations leave space for other workers and the display", "[vulkan][memory]") {
     using namespace openshot::vulkan_memory;
     constexpr uint64_t mib = 1024 * 1024;
+    // A cache must yield before the next working image stops fitting.
+    CHECK(RetentionReserve(768*mib) == 192*mib);
+    CHECK(Fits({576*mib, 768*mib}, 0, 64*mib));
+    CHECK_FALSE(Fits({576*mib, 768*mib}, 0, 64*mib + 1));
+    CHECK(RetentionReserve(128*mib) < 128*mib);
     // Two 128 MiB operations fit individually but not concurrently on the
     // smaller card. A driver with no budget must still be usable.
     CHECK(Fits({1700*mib, 2048*mib}, 0, 128*mib));
@@ -138,6 +146,9 @@ TEST_CASE("Temporary heap pressure preserves Vulkan decode position and recovers
     ResetGpuMetrics();
     {
         Restore restore;
+        // Force the allocation-denial path. A warm pool may now satisfy
+        // frame 36 without growing the heap, even with a 1 MiB limit.
+        DropOutputPools();
         REQUIRE(qputenv("OPENSHOT_GPU_MEMORY_LIMIT_MB", "1"));
         REQUIRE(QueryHeap().budget == 1024 * 1024);
         CHECK_THROWS_AS(Reservation(2*1024*1024), InsufficientSpace);
@@ -188,4 +199,24 @@ TEST_CASE("Concurrent Vulkan reservations include other threads until release", 
         CHECK(PendingBytes() == baseline + 4096);
     }
     CHECK(PendingBytes() == baseline);
+}
+
+TEST_CASE("A fresh heap sample does not restart failed preview prefetch", "[vulkan][memory]") {
+    using namespace openshot;
+    using namespace openshot::vulkan_memory;
+    if (!VulkanRenderingEnabled() || !QueryHeap().budget)
+        SKIP("Requires a Vulkan heap budget");
+    struct Owner {
+        ~Owner() { memory::Forget(this); }
+    } cache;
+    // Advertise an oversized frame without allocating its pixels.
+    constexpr uint64_t oversize = uint64_t(1) << 60;
+    const memory::FrameCost small{1, 0, {}};
+    REQUIRE(memory::Reserve(&cache, 1, {small, small, {oversize, 0, {}}}, 0, false) == 2);
+    REQUIRE(memory::PreviewCapacity(&cache, 70) == 2);
+    REQUIRE_THROWS_AS(Reservation{oversize}, InsufficientSpace);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    MemorySnapshot();
+    REQUIRE(memory::Reserve(&cache, 1, {small, small}, 0, false) == 2);
+    CHECK(memory::PreviewCapacity(&cache, 70) == 2);
 }

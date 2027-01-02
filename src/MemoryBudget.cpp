@@ -36,9 +36,13 @@ struct Account {
     Bytes demand;
     Clock::time_point next;
     int64_t capacity = -1;
+    Clock::time_point probeAfter{};
     uint64_t cpuShare = 0;
     std::vector<Surface> surfaces;
 };
+uint64_t Spare(uint64_t total, uint64_t used) {
+    return total - std::min(total, used);
+}
 struct Manager {
     std::mutex mutex;
     std::map<const void*, Account> caches;
@@ -54,15 +58,17 @@ struct Manager {
     uint64_t denials = 0;
     Clock::time_point lastPressure{};
 #endif
-    Clock::time_point next{};
+    Clock::time_point next{}, nextRam{};
 
     void Refresh() {
         const auto now = Clock::now();
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
-        // Refresh after a refused allocation, but avoid polling the OS
-        // for every frame when the heap remains tight.
+        // Start trimming while the render pipeline can still make progress.
+        // Coalesce concurrent requests and avoid polling per allocation.
         const auto refused = vulkan_memory::DeniedAllocations();
-        if (refused != denials && now - lastPressure >= std::chrono::milliseconds(100)) {
+        if (now - lastPressure >= std::chrono::milliseconds(16) &&
+            (vulkan_memory::low_headroom.load(std::memory_order_relaxed) || refused != denials)) {
+            vulkan_memory::low_headroom.store(false, std::memory_order_relaxed);
             lastPressure = now;
             denials = refused;
             next = {};
@@ -75,7 +81,12 @@ struct Manager {
 #endif
         if (now < next) return;
         next = now + std::chrono::seconds(2);
-        ram = SystemRam();
+        // A short GPU sample interval need not poll /proc and every cgroup
+        // ancestor at frame rate.
+        if (now >= nextRam) {
+            ram = SystemRam();
+            nextRam = now + std::chrono::milliseconds(250);
+        }
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
         const auto heap = vulkan_memory::QueryHeap(false);
         if (heap.budget && !vulkan_memory::Fits(heap, 0, heap.budget / 10))
@@ -86,6 +97,11 @@ struct Manager {
         limits.ram = Budget(ram, used.ram + (unified ? used.gpu + pools : 0), caps.ram);
         limits.gpu = graphics.total ? Budget(graphics, used.gpu + pools, caps.gpu)
                                     : std::min(256 * MiB, caps.gpu ? caps.gpu : 256 * MiB);
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+        if (graphics.total)
+            limits.gpu = std::min(limits.gpu,
+                Spare(graphics.free, vulkan_memory::RetentionReserve(graphics.total)));
+#endif
         if (unified) limits.gpu = std::min(limits.gpu, limits.ram);
     }
     void Remove(const void* id) {
@@ -106,9 +122,6 @@ struct Manager {
 Manager& Global() {
     static auto* m = new Manager;
     return *m;
-}
-uint64_t Spare(uint64_t total, uint64_t used) {
-    return total - std::min(total, used);
 }
 }
 
@@ -188,12 +201,11 @@ size_t Reserve(const void* owner, unsigned weight, const std::vector<FrameCost>&
     auto& m = Global();
     std::lock_guard<std::mutex> lock(m.mutex);
     m.Refresh();
-    // Keep the observed ceiling until the next sample. A shorter window
-    // can fit without eviction, which is not evidence of more free space.
-    int64_t capacity = -1;
-    auto prior = m.caches.find(owner);
-    if (prior != m.caches.end() && prior->second.next == m.next)
-        capacity = prior->second.capacity;
+    // Under heap pressure samples can arrive faster than the player ticks.
+    // Preserve a failed prefetch across samples, then probe for growth.
+    const auto prior = m.caches.find(owner);
+    const auto probeAfter = prior == m.caches.end() ? Clock::time_point{} : prior->second.probeAfter;
+    const auto capacity = prior == m.caches.end() ? -1 : prior->second.capacity;
     m.Remove(owner);
     unsigned cpu = weight, gpu = weight;
     const auto now = Clock::now();
@@ -239,7 +251,12 @@ size_t Reserve(const void* owner, unsigned weight, const std::vector<FrameCost>&
     }
     // Remember rejected demand for one sample so an early cache cannot
     // monopolize the entire budget indefinitely.
-    account.capacity = count < frames.size() && !exporting ? int64_t(count) : capacity;
+    account.capacity = capacity;
+    account.probeAfter = probeAfter;
+    if (count < frames.size() && !exporting && (now >= probeAfter || int64_t(count) < capacity)) {
+        account.capacity = int64_t(count);
+        account.probeAfter = now + std::chrono::seconds(1);
+    }
     account.demand = count ? account.held : Bytes{frames.front().ram, frames.front().gpu};
     return count;
 }
@@ -249,7 +266,7 @@ int64_t PreviewCapacity(const void* owner, int64_t local) {
     std::lock_guard<std::mutex> lock(m.mutex);
     auto it = m.caches.find(owner);
     if (it == m.caches.end() || it->second.capacity < 0 ||
-        Clock::now() >= std::min(m.next, it->second.next)) return local;
+        Clock::now() >= it->second.probeAfter) return local;
     return std::min(local, it->second.capacity);
 }
 
@@ -299,8 +316,11 @@ void SetMemoryLimits(unsigned long long ram, unsigned long long gpu) {
     auto& m = memory::Global();
     std::lock_guard<std::mutex> lock(m.mutex);
     m.caps = {ram, gpu};
-    m.next = {};
-    for (auto& item : m.caches) item.second.next = {};
+    m.next = m.nextRam = {};
+    for (auto& item : m.caches) {
+        item.second.next = {};
+        item.second.probeAfter = {};
+    }
 }
 
 std::string MemorySnapshot() {

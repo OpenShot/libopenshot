@@ -5,6 +5,7 @@
 #include "GpuDevices.h"
 #include "VulkanFrameImage.h"
 #include "VulkanMemory.h"
+#include "VulkanPool.h"
 #include "Logger.h"
 #include "MemoryBudget.h"
 #include "ColorManagement.h"
@@ -93,7 +94,7 @@ constexpr int kSlots=4;
 // its last frame is released.
 struct OutputPools {
     std::mutex mutex;
-    struct Entry { AVBufferRef* frames=nullptr; uint64_t used=0, peak=0; };
+    struct Entry { AVBufferRef* frames=nullptr; uint64_t used=0, spare=0; vulkan_memory::PoolUsage usage; };
     std::map<std::tuple<AVHWDeviceContext*,int,int,bool>,Entry> pools;
     uint64_t clock=0;
 };
@@ -105,11 +106,19 @@ constexpr VkImageUsageFlags kOutputUsage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USA
 // steady use (a preview plus a few clip or effect sizes) are asked for far
 // more often than this.
 constexpr uint64_t kIdlePoolUses=240;
-// Returns a new reference the caller must release.
-AVBufferRef* OutputPool(AVBufferRef* device_ref,int w,int h,bool encode_nv12){
+// Serialize checkout with pool trimming. Only errors need a context
+// reference for diagnostics after dropping the mutex.
+int AllocateOutput(AVBufferRef* device_ref,int w,int h,bool encode_nv12,AVFrame* frame,AVBufferRef** failed){
     auto& shared=SharedPools();
     const std::lock_guard<std::mutex> lock(shared.mutex);
-    auto& entry=shared.pools[{reinterpret_cast<AVHWDeviceContext*>(device_ref->data),w,h,encode_nv12}];
+    const auto key=std::make_tuple(reinterpret_cast<AVHWDeviceContext*>(device_ref->data),w,h,encode_nv12);
+    const auto found=shared.pools.find(key);
+    const uint64_t pixels=uint64_t(w)*h;
+    const uint64_t bytes=encode_nv12 ? pixels*3/2 : pixels*4;
+    // Reject growth before creating even an empty context for a new size.
+    const bool reuse=found!=shared.pools.end() && found->second.usage.SpareCount()>0;
+    vulkan_memory::Reservation reserve(reuse ? 0 : bytes);
+    auto& entry=shared.pools[key];
     entry.used=++shared.clock;
     auto& pool=entry.frames;
     if(!pool){
@@ -123,34 +132,39 @@ AVBufferRef* OutputPool(AVBufferRef* device_ref,int w,int h,bool encode_nv12){
         vc->usage=static_cast<VkImageUsageFlagBits>(kOutputUsage);
         const int status=av_hwframe_ctx_init(frames);
         if(status<0){
-            av_buffer_unref(&frames); shared.pools.erase({reinterpret_cast<AVHWDeviceContext*>(device_ref->data),w,h,encode_nv12});
+            av_buffer_unref(&frames); shared.pools.erase(key);
             AvCheck(status,"Initialize Vulkan compositor output");
         }
         pool=frames;
     }
-    // FFmpeg retains returned buffers. Context references approximate the
-    // high-water count (including this request); alignment is driver-specific.
-    const uint64_t pixels=uint64_t(w)*h;
-    const uint64_t bytes=encode_nv12 ? pixels*3/2 : pixels*4;
-    entry.peak=std::max(entry.peak,bytes*av_buffer_get_ref_count(pool));
-    AVBufferRef* ref=av_buffer_ref(pool);
-    if(!ref) throw std::bad_alloc();
-    // The caller retains its reference even when a single pool is too large
-    // to keep. Outstanding images stay valid until their users release them.
+    const int result=entry.usage.Get(pool,frame);
+    if(result<0){
+        *failed=av_buffer_ref(pool);
+        if(!*failed) throw std::bad_alloc();
+        return result;
+    }
+    // Snapshot each spare count once. Buffers can return during trimming.
     uint64_t retained=0;
-    for(const auto& item:shared.pools) retained+=item.second.peak;
+    for(auto& item:shared.pools){
+        item.second.spare=item.second.usage.SpareBytes();
+        retained+=item.second.spare;
+    }
     const auto allowance=memory::ReservePool(memory::Pool::Output,retained);
     while(!shared.pools.empty()) {
         auto oldest=std::min_element(shared.pools.begin(),shared.pools.end(),
             [](const auto& a,const auto& b){return a.second.used<b.second.used;});
         if(shared.pools.size()<=16 && retained<=allowance &&
            shared.clock-oldest->second.used<=kIdlePoolUses) break;
-        retained-=oldest->second.peak;
+        if(retained>allowance && !oldest->second.spare && shared.pools.size()<=16 &&
+           shared.clock-oldest->second.used<=kIdlePoolUses)
+            oldest=std::max_element(shared.pools.begin(),shared.pools.end(),
+                [](const auto& a,const auto& b){return a.second.spare<b.second.spare;});
+        retained-=oldest->second.spare;
         av_buffer_unref(&oldest->second.frames);
         shared.pools.erase(oldest);
     }
     if(retained<allowance) memory::ReservePool(memory::Pool::Output,retained);
-    return ref;
+    return result;
 }
 // Shared across dependent compute submissions. Only small parameter tables are
 // written by the host; all intermediate pixels and reductions stay on the GPU.
@@ -465,10 +479,8 @@ public:
 #ifdef __APPLE__
             output.reset(AllocateMacVulkanFrame(device_ref,width,height,encode_nv12));
 #else
-            const uint64_t output_pixels=uint64_t(width)*height;
-            vulkan_memory::Reservation reserve(encode_nv12 ? output_pixels*3/2 : output_pixels*4);
-            AVBufferRef* pool=OutputPool(device_ref,width,height,encode_nv12);
-            const int allocated=av_hwframe_get_buffer(pool,output.get(),0);
+            AVBufferRef* pool=nullptr;
+            const int allocated=AllocateOutput(device_ref,width,height,encode_nv12,output.get(),&pool);
             std::string operation="Allocate compositor output";
             if(allocated<0){
                 const auto* fc=reinterpret_cast<const AVHWFramesContext*>(pool->data);

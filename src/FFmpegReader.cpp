@@ -2584,7 +2584,8 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
 		} catch (const vulkan_memory::InsufficientSpace&) {
 			// Convert the already-decoded picture in software. Never reopen or
 			// seek on a reservation refusal. The next picture can use Vulkan.
-			vulkan_memory::DropOutputPools();
+			// Keep the pool available as in-flight submissions return buffers.
+			// Retiring it here would strand them until the last frame is gone.
 			AVFrame* host = av_frame_alloc();
 			if (!host || av_hwframe_transfer_data(host, pFrame, 0) < 0
 				|| av_frame_copy_props(host, pFrame) < 0) {

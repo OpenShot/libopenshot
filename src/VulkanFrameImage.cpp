@@ -21,7 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include "VulkanPool.h"
 extern "C" {
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersrc.h>
@@ -112,6 +112,8 @@ Reservation::Reservation(uint64_t required) : bytes(required) {
     // Include its reservation even if its charge is released meanwhile.
     const auto outstanding = pending.load();
     const auto heap = QueryHeap(false);
+    if (heap.budget && !Fits(heap, outstanding, heap.budget / 6))
+        low_headroom.store(true, std::memory_order_relaxed);
     if (!Fits(heap, outstanding, bytes) || (!heap.budget && UnderPressure())) {
         ++denied;
         throw InsufficientSpace();
@@ -201,11 +203,11 @@ VulkanFrameImage::~VulkanFrameImage() = default;
 int VulkanFrameImage::GetWidth() const { return impl->frame->width; }
 int VulkanFrameImage::GetHeight() const { return impl->frame->height; }
 const AVFrame* VulkanFrameImage::GetFrame() const { return impl->frame.get(); }
-int64_t VulkanFrameImage::GetBytes() const {
+static int64_t VulkanBytes(const AVFrame* source) {
 #ifdef __APPLE__
-    if (IsMacVulkanFrame(impl->frame.get())) return MacVulkanFrameBytes(impl->frame.get());
+    if (IsMacVulkanFrame(source)) return MacVulkanFrameBytes(source);
 #endif
-    const auto* frame = reinterpret_cast<const AVVkFrame*>(impl->frame->data[0]);
+    const auto* frame = reinterpret_cast<const AVVkFrame*>(source->data[0]);
     int64_t bytes = 0;
     for (int i = 0; i < AV_NUM_DATA_POINTERS; ++i) {
         if (frame->mem[i] == VK_NULL_HANDLE) continue;
@@ -222,6 +224,33 @@ int64_t VulkanFrameImage::GetBytes() const {
     }
     return bytes;
 }
+int64_t VulkanFrameImage::GetBytes() const { return VulkanBytes(impl->frame.get()); }
+
+int vulkan_memory::PoolUsage::Get(AVBufferRef* context, AVFrame* frame) {
+    const int result = av_hwframe_get_buffer(context, frame, 0);
+    if (result < 0) return result;
+
+    // Track the underlying buffer lifetime, including av_frame_ref copies
+    // held by submissions and encoders after a FrameImage is destroyed.
+    auto* buffer = frame->buf[0];
+    const auto bytes = VulkanBytes(frame);
+    auto checkout = std::make_unique<Checkout>(Checkout{active, buffer, bytes});
+    auto release = [](void* opaque, uint8_t*) {
+        std::unique_ptr<Checkout> item(static_cast<Checkout*>(opaque));
+        av_buffer_unref(&item->buffer);
+        item->active->bytes -= item->bytes;
+        --item->active->count;
+    };
+    auto* tracked = av_buffer_create(buffer->data, buffer->size, release, checkout.get(), 0);
+    if (!tracked) throw std::bad_alloc();
+    checkout.release();
+    frame->buf[0] = tracked;
+    ++active->count;
+    active->bytes += bytes;
+    if (buffers.insert(frame->data[0]).second) allocated += bytes;
+    return result;
+}
+
 QImage VulkanFrameImage::Materialize() const {
     std::lock_guard<std::mutex> lock(impl->mutex);
     static std::atomic<uint64_t> trace_count{0};
@@ -518,15 +547,10 @@ public:
 };
 struct UploadCache {
     struct Entry { std::shared_ptr<const FrameImage> surface; int64_t bytes; uint64_t age; const void* pool; };
-    // Images handed out from a pool and still alive. Updated when an image
-    // is destroyed, on any thread, so it is shared and atomic.
-    struct InUse { std::atomic<int64_t> buffers{0}; std::atomic<int64_t> bytes{0}; };
-    // buffers/bytes count each distinct GPU buffer the pool has created. A
-    // buffer FFmpeg hands out again is not counted twice.
     struct Pool {
-        OwnedBuffer frames; uint64_t age;
-        std::unordered_set<const void*> buffers; int64_t bytes = 0;
-        std::shared_ptr<InUse> in_use = std::make_shared<InUse>();
+        OwnedBuffer frames;
+        uint64_t age;
+        vulkan_memory::PoolUsage usage;
     };
     std::mutex mutex;
     std::unique_ptr<UploadStaging> staging;
@@ -548,8 +572,8 @@ constexpr int64_t upload_budget = 64 * 1024 * 1024;
 constexpr int64_t spare_buffer_limit = 32;
 constexpr int64_t spare_bytes_limit = upload_budget / 4;
 bool HoldsTooManySpares(const UploadCache::Pool& pool) {
-    const int64_t spare_buffers = int64_t(pool.buffers.size()) - pool.in_use->buffers.load();
-    const int64_t spare_bytes = pool.bytes - pool.in_use->bytes.load();
+    const int64_t spare_buffers = pool.usage.SpareCount();
+    const int64_t spare_bytes = pool.usage.SpareBytes();
     return spare_buffers > spare_buffer_limit || (spare_buffers > 2 && spare_bytes > spare_bytes_limit);
 }
 void RetireUploadPool(UploadCache& cache, decltype(UploadCache::pools)::iterator pool) {
@@ -574,10 +598,7 @@ void RetireOldestUploadPool(UploadCache& cache) {
 uint64_t RetainedUploads(const UploadCache& cache) {
     uint64_t bytes = cache.bytes;
     for (const auto& item : cache.pools) {
-        const auto& pool = item.second;
-        // Another thread can return a buffer to FFmpeg just before it
-        // decrements in_use. A concurrent reuse must not wrap below zero.
-        bytes += std::max<int64_t>(0, pool.bytes - pool.in_use->bytes.load());
+        bytes += item.second.usage.SpareBytes();
     }
     return bytes;
 }
@@ -625,24 +646,12 @@ AVBufferRef* UploadPool(UploadCache& cache, int width, int height) {
 // pool knows which of its buffers are spare.
 std::shared_ptr<const VulkanFrameImage> AllocateUploadImage(UploadCache& cache, int width, int height, AVFrame* frame) {
     auto* context = UploadPool(cache, width, height);
-    {
-        vulkan_memory::Reservation reserve(uint64_t(width) * height * 4);
-        Check(av_hwframe_get_buffer(context, frame, 0), "Allocate uploaded image");
-    }
     auto& pool = cache.pools.at({width, height});
-    auto image = std::make_unique<VulkanFrameImage>(frame, true);
-    const int64_t bytes = image->GetBytes();
-    if (pool.buffers.insert(frame->data[0]).second)
-        pool.bytes += bytes;
-    auto in_use = pool.in_use;
-    std::shared_ptr<const VulkanFrameImage> tracked(image.get(), [in_use, bytes](const VulkanFrameImage* released) {
-        delete released;
-        --in_use->buffers;
-        in_use->bytes -= bytes;
-    });
-    (void) image.release();
-    ++in_use->buffers;
-    in_use->bytes += bytes;
+    {
+        vulkan_memory::Reservation reserve(pool.usage.SpareCount() > 0 ? 0 : uint64_t(width) * height * 4);
+        Check(pool.usage.Get(context, frame), "Allocate uploaded image");
+    }
+    auto tracked = std::make_shared<VulkanFrameImage>(frame, true);
     TrimUploads(cache);
     return tracked;
 }

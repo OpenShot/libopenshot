@@ -3524,3 +3524,58 @@ TEST_CASE("Vulkan compute queues must be enabled and support compute", "[vulkan]
     CHECK(openshot::VulkanComputeQueueFamily(&context) == 7);
 #endif
 }
+
+#ifndef __APPLE__
+TEST_CASE("Busy output pools charge only returned Vulkan buffers", "[vulkan][memory]") {
+    if (!VulkanAvailable()) return;
+    struct Restore {
+        ~Restore() { openshot::SetMemoryLimits(); openshot::ReleaseVulkanMemory(); }
+    } restore;
+    openshot::ReleaseVulkanMemory();
+    openshot::SetMemoryLimits(0, 4 * 1024 * 1024);
+    std::deque<std::shared_ptr<const openshot::FrameImage>> live;
+    std::set<const void*> pools;
+    for (int i = 0; i < 80; ++i) {
+        auto image = std::dynamic_pointer_cast<const openshot::VulkanFrameImage>(
+            openshot::SolidVulkanImage(256, 256, Qt::red));
+        REQUIRE(image);
+        pools.insert(image->GetFrame()->hw_frames_ctx->data);
+        live.push_back(image);
+        if (live.size() > 12) live.pop_front();
+    }
+    CHECK(pools.size() == 1);
+    CHECK(openshot::stringToJson(openshot::MemorySnapshot())["gpu_output_pools"].asUInt64() == 0);
+    CHECK(live.front()->Materialize().pixelColor(20, 20) == QColor(Qt::red));
+}
+#endif
+
+#ifndef __APPLE__
+TEST_CASE("Only returned buffers bypass Vulkan heap admission", "[vulkan][memory]") {
+    using namespace openshot;
+    if (!VulkanAvailable() || !vulkan_memory::QueryHeap().budget)
+        SKIP("Requires a Vulkan heap budget");
+    struct Restore {
+        QByteArray value = qgetenv("OPENSHOT_GPU_MEMORY_LIMIT_MB");
+        ~Restore() {
+            if (value.isNull()) qunsetenv("OPENSHOT_GPU_MEMORY_LIMIT_MB");
+            else qputenv("OPENSHOT_GPU_MEMORY_LIMIT_MB", value);
+            ReleaseVulkanMemory();
+        }
+    } restore;
+    ReleaseVulkanMemory();
+    auto image = std::dynamic_pointer_cast<const VulkanFrameImage>(AllocateVulkanImage(1024, 512));
+    REQUIRE(image);
+    auto* pixels = image->GetFrame()->data[0];
+    auto release = [](AVFrame* f) { av_frame_free(&f); };
+    std::unique_ptr<AVFrame, decltype(release)> clone(av_frame_clone(image->GetFrame()), release);
+    REQUIRE(clone);
+    image.reset();
+    REQUIRE(qputenv("OPENSHOT_GPU_MEMORY_LIMIT_MB", "1"));
+    REQUIRE_THROWS_AS(AllocateVulkanImage(1024, 512), vulkan_memory::InsufficientSpace);
+    clone.reset();
+    auto reused = std::dynamic_pointer_cast<const VulkanFrameImage>(AllocateVulkanImage(1024, 512));
+    REQUIRE(reused);
+    CHECK(reused->GetFrame()->data[0] == pixels);
+    CHECK(vulkan_memory::PendingBytes() == 0);
+}
+#endif

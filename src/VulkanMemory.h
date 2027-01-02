@@ -59,11 +59,23 @@ inline bool Critical(Heap heap, uint64_t required = 0) {
     return Exhausted(heap.usage + Headroom(heap.budget) / 2, heap.budget, required);
 }
 
+// Admission already samples the heap. Wake the cache budget before
+// allocation refusals start, without acquiring the manager mutex here.
+inline std::atomic<bool> low_headroom{false};
+
+inline uint64_t AdmissionReserve(uint64_t budget) {
+    return std::min(Headroom(budget) / 2, budget / 5);
+}
+// Stop retaining frames before rejecting render work. Allow a working
+// margin of up to two 4K RGBA surfaces above the admission reserve.
+inline uint64_t RetentionReserve(uint64_t budget) {
+    return AdmissionReserve(budget) + std::min<uint64_t>(64 * 1024 * 1024, budget / 12);
+}
 // Keep decoder references and presentation alive when an optional surface
 // would consume the last of the heap. Unknown budgets use driver errors.
 inline bool Fits(Heap heap, uint64_t pending, uint64_t bytes) {
     if (!heap.budget) return true;
-    const auto reserve = std::min(Headroom(heap.budget) / 2, heap.budget / 5);
+    const auto reserve = AdmissionReserve(heap.budget);
     const auto available = heap.budget - std::min(heap.budget, heap.usage);
     return available >= reserve && pending <= available - reserve
         && bytes <= available - reserve - pending;
