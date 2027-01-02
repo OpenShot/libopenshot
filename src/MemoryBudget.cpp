@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "CgroupMemory.h"
 #include "MemoryBudget.h"
 #include "Json.h"
 #include <algorithm>
@@ -119,6 +120,8 @@ static void Constrain(Available& ram, std::string root, std::string path, bool v
         const auto dir = root + path;
         if ((std::ifstream(dir + (v2 ? "/memory.max" : "/memory.limit_in_bytes")) >> limit)
             && (std::ifstream(dir + (v2 ? "/memory.current" : "/memory.usage_in_bytes")) >> current)) {
+            std::ifstream stats(dir + "/memory.stat");
+            current = CgroupWorkingSet(current, stats, v2);
             ram.total = std::min(ram.total, limit);
             ram.free = std::min(ram.free, Spare(limit, current));
         }

@@ -19,6 +19,8 @@
 
 #include "CacheMemory.h"
 #include "MemoryBudget.h"
+#include "CgroupMemory.h"
+#include <sstream>
 #include "GpuMetrics.h"
 #include "Frame.h"
 #include "Json.h"
@@ -541,4 +543,15 @@ TEST_CASE("Large CPU caches still honor a reduced budget and explicit removals",
 	REQUIRE(smallest);
 	CHECK(smallest->number == 989);
 	CHECK(cache.GetBytes() == 12 * bytes);
+}
+
+TEST_CASE("Container budgets reclaim only inactive file cache", "[memory]") {
+    std::istringstream unified("anon 200\nfile 800\nactive_file 300\ninactive_file 500\n");
+    CHECK(memory::CgroupWorkingSet(1000, unified, true) == 500);
+    std::istringstream legacy("inactive_file 100\ntotal_inactive_file 400\n");
+    CHECK(memory::CgroupWorkingSet(1000, legacy, false) == 600);
+    std::istringstream missing("file 500\ninactive_anon 100\n");
+    CHECK(memory::CgroupWorkingSet(1000, missing, true) == 1000);
+    std::istringstream raced("inactive_file 1100\n");
+    CHECK(memory::CgroupWorkingSet(1000, raced, true) == 0);
 }
