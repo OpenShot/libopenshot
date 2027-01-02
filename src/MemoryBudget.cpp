@@ -26,15 +26,22 @@ namespace memory {
 namespace {
 constexpr uint64_t MiB = 1024 * 1024;
 using Clock = std::chrono::steady_clock;
+using Surface = std::weak_ptr<const void>;
+struct SurfaceUse { uint64_t bytes; size_t users; };
 struct Account {
     Bytes held;
     unsigned weight;
     Bytes demand;
     Clock::time_point next;
+    uint64_t cpuShare = 0;
+    std::vector<Surface> surfaces;
 };
 struct Manager {
     std::mutex mutex;
     std::map<const void*, Account> caches;
+    // Count a decoder surface once, even when forwarded through a mapper
+    // and cached under several frame numbers. Never own its pixels.
+    std::map<Surface, SurfaceUse, std::owner_less<Surface>> surfaces;
     Available ram{}, graphics{};
     Bytes caps, limits, used;
     uint64_t pools = 0, uploads = 0, outputs = 0;
@@ -82,7 +89,13 @@ struct Manager {
         auto it = caches.find(id);
         if (it == caches.end()) return;
         used.ram -= it->second.held.ram;
-        used.gpu -= it->second.held.gpu;
+        for (const auto& key : it->second.surfaces) {
+            auto surface = surfaces.find(key);
+            if (--surface->second.users == 0) {
+                used.gpu -= surface->second.bytes;
+                surfaces.erase(surface);
+            }
+        }
         caches.erase(it);
     }
 };
@@ -165,7 +178,7 @@ uint64_t Budget(Available system, uint64_t retained, uint64_t cap) {
                      free / 2 + std::min(retained, system.total) / 2});
 }
 
-size_t Reserve(const void* owner, unsigned weight, const std::vector<Bytes>& frames,
+size_t Reserve(const void* owner, unsigned weight, const std::vector<FrameCost>& frames,
                uint64_t local, bool exporting) {
     auto& m = Global();
     std::lock_guard<std::mutex> lock(m.mutex);
@@ -179,29 +192,60 @@ size_t Reserve(const void* owner, unsigned weight, const std::vector<Bytes>& fra
         if (a.demand.ram || m.unified) cpu += a.weight;
         if (a.demand.gpu) gpu += a.weight;
     }
-    const auto ram = std::min(m.limits.ram / cpu * weight,
-        Spare(m.limits.ram, m.used.ram + (m.unified ? m.used.gpu + m.pools : 0)));
+    const auto share = m.limits.ram / cpu * weight;
+    const auto ram = std::min(share, Spare(m.limits.ram,
+        m.used.ram + (m.unified ? m.used.gpu + m.pools : 0)));
     const auto vram = std::min(m.limits.gpu / gpu * weight,
         Spare(m.limits.gpu, m.used.gpu + m.pools));
-    Bytes held;
+    if (frames.empty()) return 0;
+    auto& account = m.caches[owner];
+    account.weight = weight;
+    account.next = m.next;
+    account.cpuShare = share;
+    uint64_t localBytes = 0, addedGpu = 0;
     size_t count = 0;
     for (const auto& frame : frames) {
-        Bytes next{held.ram + frame.ram, held.gpu + frame.gpu};
-        if (next.ram + (m.unified ? next.gpu : 0) > ram || next.gpu > vram) break;
-        // Preserve the historical local floor only within the shared allowance.
-        if (local && next.ram + next.gpu > local && count >= (next.gpu ? 1u : 20u)) break;
         if (exporting && count >= 4) break;
-        held = next;
+        const auto found = frame.gpu ? m.surfaces.find(frame.surface) : m.surfaces.end();
+        const auto extra = found == m.surfaces.end() ? frame.gpu : 0;
+        const auto nextRam = account.held.ram + frame.ram;
+        if (extra > vram - addedGpu || nextRam > ram ||
+            (m.unified && addedGpu + extra > ram - nextRam)) break;
+        // The local size contract counts logical frames, including aliases.
+        localBytes += frame.ram + frame.gpu;
+        if (local && localBytes > local && count >= (frame.gpu || account.held.gpu ? 1u : 20u)) break;
+        if (frame.gpu) {
+            auto it = m.surfaces.try_emplace(frame.surface, SurfaceUse{frame.gpu, 0}).first;
+            account.surfaces.push_back(frame.surface);
+            ++it->second.users;
+            m.used.gpu += extra;
+            addedGpu += extra;
+            account.held.gpu += frame.gpu;
+        }
+        account.held.ram = nextRam;
+        m.used.ram += frame.ram;
         ++count;
     }
-    if (!frames.empty()) {
-        // Keep unsuccessful requests visible until the next activity sample.
-        // Otherwise the first cache to fill the budget could starve all others.
-        m.caches.emplace(owner, Account{held, weight, count ? held : frames.front(), m.next});
-        m.used.ram += held.ram;
-        m.used.gpu += held.gpu;
-    }
+    // Remember rejected demand for one sample so an early cache cannot
+    // monopolize the entire budget indefinitely.
+    account.demand = count ? account.held : Bytes{frames.front().ram, frames.front().gpu};
     return count;
+}
+
+bool AppendCpu(const void* owner, uint64_t bytes, uint64_t local) {
+    auto& m = Global();
+    std::lock_guard<std::mutex> lock(m.mutex);
+    const auto it = m.caches.find(owner);
+    if (it == m.caches.end()) return false;
+    auto& account = it->second;
+    if (account.held.gpu || Clock::now() >= std::min(m.next, account.next)) return false;
+    const auto used = m.used.ram + (m.unified ? m.used.gpu + m.pools : 0);
+    if (bytes > Spare(m.limits.ram, used) || bytes > Spare(account.cpuShare, account.held.ram)
+        || (local && bytes > Spare(local, account.held.ram))) return false;
+    account.held.ram += bytes;
+    account.demand = account.held;
+    m.used.ram += bytes;
+    return true;
 }
 
 void Forget(const void* owner) {

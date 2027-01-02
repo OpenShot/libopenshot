@@ -67,7 +67,15 @@ void CacheMemory::Add(std::shared_ptr<Frame> frame)
 		ordered_frame_numbers.push_back(frame_number);
 		needs_range_processing = true;
 
-		// Clean up old frames
+		// Large CPU/audio caches should not rescan every frame on every
+		// insert. Periodically reconcile mutable frames and changed demand.
+		if (!working && frame_numbers.size() > 32 && frame_numbers.size() % 64
+			&& !gpu_metrics::Exporting()) {
+			int64_t ram, gpu;
+			frame->GetMemoryBytes(ram, gpu);
+			if (!gpu && memory::AppendCpu(this, ram, max_bytes > 0 ? max_bytes : 0))
+				return;
+		}
 		CleanUp();
 	}
 }
@@ -122,7 +130,7 @@ std::shared_ptr<Frame> CacheMemory::GetSmallestFrame()
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
-	// Loop through frame numbers
+	if (!working && !frames.empty() && memory::Due(this)) CleanUp();
 	std::deque<int64_t>::iterator itr;
 	int64_t smallest_frame = -1;
 	for(itr = frame_numbers.begin(); itr != frame_numbers.end(); ++itr)
@@ -145,6 +153,7 @@ int64_t CacheMemory::GetBytes()
 	// Create a scoped lock, to protect the cache from multiple threads
 	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
+	if (!working && !frames.empty() && memory::Due(this)) CleanUp();
 	int64_t total_bytes = 0;
 
 	// Loop through frames, and calculate total bytes
@@ -276,12 +285,12 @@ void CacheMemory::CleanUp()
 	}
 	// Frames can acquire CPU pixels and audio after insertion. Measure them
 	// outside the manager lock, without reading back hardware surfaces.
-	std::vector<memory::Bytes> costs;
+	std::vector<memory::FrameCost> costs;
 	costs.reserve(frame_numbers.size());
 	for (auto number : frame_numbers) {
 		int64_t ram, gpu;
-		frames.at(number)->GetMemoryBytes(ram, gpu);
-		costs.push_back({uint64_t(ram), uint64_t(gpu)});
+		auto surface = frames.at(number)->MeasureStorage(ram, gpu);
+		costs.push_back({uint64_t(ram), uint64_t(gpu), std::move(surface)});
 	}
 	const auto keep = memory::Reserve(this, weight, costs, max_bytes > 0 ? max_bytes : 0,
 	                                  gpu_metrics::Exporting());
@@ -306,6 +315,7 @@ std::string CacheMemory::Json() {
 
 // Generate Json::Value for this object
 Json::Value CacheMemory::JsonValue() {
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	// Process range data (if anything has changed)
 	CalculateRanges();
@@ -345,6 +355,7 @@ void CacheMemory::SetJson(const std::string value) {
 
 // Load Json::Value into this object
 void CacheMemory::SetJsonValue(const Json::Value root) {
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	// Close timeline before we do anything (this also removes all open and closing clips)
 	Clear();

@@ -38,6 +38,11 @@ namespace openshot {
 		int64_t max_bytes; ///< This is the max number of bytes to cache (0 = no limit)
 
 		bool needs_range_processing; ///< Something has changed, and the range data needs to be re-calculated
+		// Keep these flags in the alignment gap before json_ranges. Adding
+		// fields to CacheMemory changes the size of every embedded cache.
+		unsigned char weight = 1;
+		bool working = false;
+		bool dropped_newest = false;
 		std::string json_ranges; ///< JSON ranges of frame numbers
 		std::vector<int64_t> ordered_frame_numbers; ///< Ordered list of frame numbers used by cache
 		std::map<int64_t, int64_t> frame_ranges;	///< This map holds the ranges of frames, useful for quickly displaying the contents of the cache
@@ -98,11 +103,11 @@ namespace openshot {
 		virtual void Touch(int64_t frame_number) = 0;
 
 		/// Gets the maximum bytes value
-		int64_t GetMaxBytes() { return max_bytes; };
+		int64_t GetMaxBytes() { std::lock_guard<std::recursive_mutex> lock(*cacheMutex); return max_bytes; }
 
 		/// @brief Set maximum bytes to a different amount
 		/// @param number_of_bytes The maximum bytes to allow in the cache. Once exceeded, the cache will purge the oldest frames.
-		void SetMaxBytes(int64_t number_of_bytes) { max_bytes = number_of_bytes; };
+		void SetMaxBytes(int64_t number_of_bytes) { std::lock_guard<std::recursive_mutex> lock(*cacheMutex); max_bytes = number_of_bytes; }
 
 		/// @brief Set maximum bytes to a different amount based on a ReaderInfo struct
 		/// @param number_of_frames The maximum number of frames to hold in cache

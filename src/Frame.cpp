@@ -397,16 +397,26 @@ int64_t Frame::GetBytes()
 
 void Frame::GetMemoryBytes(int64_t& ram, int64_t& gpu)
 {
+	MeasureStorage(ram, gpu);
+}
+
+std::weak_ptr<const void> Frame::MeasureStorage(int64_t& ram, int64_t& gpu)
+{
+	std::weak_ptr<const void> surface;
 	ram = gpu = 0;
 	{
 		const std::lock_guard<std::recursive_mutex> lock(addingImageMutex);
 		if (image) ram = int64_t(image->bytesPerLine()) * image->height();
 #ifdef OPENSHOT_ENABLE_GPU_FRAME
-		if (deferred_image) gpu = deferred_image->GetBytes();
+		if (deferred_image) {
+			gpu = deferred_image->GetBytes();
+			surface = deferred_image;
+		}
 #endif
 	}
 	const std::lock_guard<std::recursive_mutex> lock(addingAudioMutex);
 	if (audio) ram += int64_t(audio->getNumSamples()) * audio->getNumChannels() * sizeof(float);
+	return surface;
 }
 
 // Get pixel data (as packets)

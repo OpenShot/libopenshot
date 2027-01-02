@@ -222,6 +222,10 @@ namespace openshot
 		int64_t GetBytes();
 		/// Snapshot CPU and deferred surface bytes without materializing pixels.
 		void GetMemoryBytes(int64_t& ram, int64_t& gpu);
+#ifndef SWIG
+		// Identify shared surfaces without keeping them alive.
+		std::weak_ptr<const void> MeasureStorage(int64_t& ram, int64_t& gpu);
+#endif
 
 		/// Get pointer to Qt QImage image object
 		std::shared_ptr<QImage> GetImage();

@@ -33,10 +33,6 @@ namespace openshot {
 
 		/// Clean up cached frames that exceed the max number of bytes
 		void CleanUp();
-		int weight = 1;
-		bool working = false;
-		// Distinguish automatic eviction from explicit frame invalidation.
-		bool dropped_newest = false;
 		bool DroppedNewest();
 		friend class Timeline;
 		friend class FFmpegReader;

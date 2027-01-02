@@ -438,7 +438,7 @@ TEST_CASE("Shared GPU ceiling counts surfaces without materializing images", "[m
 	for (int i = 1; i <= 4; ++i) {
 		auto frame = std::make_shared<Frame>();
 		frame->number = i;
-		frame->AddDeferredImage(surface);
+		frame->AddDeferredImage(i == 4 ? surface : std::make_shared<CacheTestSurface>());
 		cache.Add(frame);
 	}
 	CHECK(cache.Count() == 2);
@@ -465,4 +465,80 @@ TEST_CASE("Concurrent caches share a single RAM allowance", "[memory]") {
 	CHECK(total > 0);
 	CHECK(total <= limit);
 	CHECK(stringToJson(MemorySnapshot())["ram_cached"].asInt64() == total);
+}
+
+#ifdef OPENSHOT_ENABLE_GPU_FRAME
+TEST_CASE("Forwarded surfaces are charged once and released with the last cache", "[memory][gpu]") {
+	RestoreLimits restore;
+	SetMemoryLimits(0, 1024);
+	CacheMemory reader, mapper;
+	auto image = std::make_shared<CacheTestSurface>();
+	std::weak_ptr<CacheTestSurface> lifetime = image;
+	for (int n = 1; n <= 3; ++n) {
+		auto frame = std::make_shared<Frame>();
+		frame->number = n;
+		frame->AddDeferredImage(image);
+		reader.Add(frame);
+		mapper.Add(frame);
+	}
+	REQUIRE(reader.Count() == 3);
+	REQUIRE(mapper.Count() == 3);
+	CHECK(stringToJson(MemorySnapshot())["gpu_cached"].asUInt64() == 1024);
+	CHECK(image->reads == 0);
+	image.reset();
+	reader.Clear();
+	CHECK_FALSE(lifetime.expired());
+	CHECK(stringToJson(MemorySnapshot())["gpu_cached"].asUInt64() == 1024);
+	mapper.Clear();
+	CHECK(lifetime.expired());
+	CHECK(stringToJson(MemorySnapshot())["gpu_cached"].asUInt64() == 0);
+}
+#endif
+
+TEST_CASE("Concurrent cache limits, ranges and destruction reconcile retained bytes", "[memory][thread]") {
+	RestoreLimits restore;
+	CacheMemory cache;
+	const auto bytes = PixelFrame(0)->GetBytes();
+	std::thread producer([&] {
+		for (int n = 0; n < 600; ++n) {
+			cache.Add(PixelFrame(n));
+			if (n % 40 == 0) cache.Clear();
+		}
+	});
+	std::thread observer([&] {
+		for (int n = 0; n < 200; ++n) {
+			cache.SetMaxBytes(bytes * (n % 31 + 1));
+			cache.Json();
+			cache.GetFrames();
+			MemorySnapshot();
+		}
+	});
+	for (int n = 0; n < 200; ++n) {
+		SetMemoryLimits(bytes * (n % 15 + 1));
+		CacheMemory temporary;
+		temporary.Add(PixelFrame(n));
+	}
+	producer.join();
+	observer.join();
+	SetMemoryLimits(bytes * 4);
+	CHECK(cache.GetBytes() <= bytes * 4);
+	CHECK(stringToJson(MemorySnapshot())["ram_cached"].asInt64() == cache.GetBytes());
+	cache.Clear();
+	CHECK(stringToJson(MemorySnapshot())["caches"].asInt64() == 0);
+}
+
+TEST_CASE("Large CPU caches still honor a reduced budget and explicit removals", "[memory]") {
+	RestoreLimits restore;
+	CacheMemory cache;
+	const auto bytes = PixelFrame(0)->GetBytes();
+	SetMemoryLimits(1000 * bytes);
+	for (int n = 1; n <= 1000; ++n) cache.Add(PixelFrame(n));
+	REQUIRE(cache.Count() == 1000);
+	cache.Remove(1, 250);
+	CHECK(stringToJson(MemorySnapshot())["ram_cached"].asInt64() == 750 * bytes);
+	SetMemoryLimits(12 * bytes);
+	auto smallest = cache.GetSmallestFrame();
+	REQUIRE(smallest);
+	CHECK(smallest->number == 989);
+	CHECK(cache.GetBytes() == 12 * bytes);
 }

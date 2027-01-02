@@ -28,7 +28,7 @@ CacheBase::CacheBase(int64_t max_bytes) : max_bytes(max_bytes) {
 void CacheBase::SetMaxBytesFromInfo(int64_t number_of_frames, int width, int height, int sample_rate, int channels)
 {
 	// n frames X height X width X 4 colors of chars X audio channels X 4 byte floats
-	int64_t bytes = number_of_frames * (height * width * 4 + (sample_rate * channels * 4));
+	int64_t bytes = number_of_frames * (int64_t(height) * width * 4 + int64_t(sample_rate) * channels * 4);
 	SetMaxBytes(bytes);
 }
 
@@ -98,6 +98,7 @@ void CacheBase::CalculateRanges() {
 
 // Generate Json::Value for this object
 Json::Value CacheBase::JsonValue() {
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	// Create root json object
 	Json::Value root;
@@ -109,6 +110,7 @@ Json::Value CacheBase::JsonValue() {
 
 // Load Json::Value into this object
 void CacheBase::SetJsonValue(const Json::Value root) {
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	// Set data from Json (if key is found)
 	if (!root["max_bytes"].isNull())

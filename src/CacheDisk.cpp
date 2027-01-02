@@ -430,6 +430,7 @@ std::string CacheDisk::Json() {
 
 // Generate Json::Value for this object
 Json::Value CacheDisk::JsonValue() {
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	// Process range data (if anything has changed)
 	CalculateRanges();
@@ -474,6 +475,7 @@ void CacheDisk::SetJson(const std::string value) {
 
 // Load Json::Value into this object
 void CacheDisk::SetJsonValue(const Json::Value root) {
+	const std::lock_guard<std::recursive_mutex> lock(*cacheMutex);
 
 	// Close timeline before we do anything (this also removes all open and closing clips)
 	Clear();

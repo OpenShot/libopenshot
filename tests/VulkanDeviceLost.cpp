@@ -8,6 +8,7 @@
 #include "GpuMetrics.h"
 #include "Json.h"
 #include <QByteArray>
+#include <future>
 #include "VulkanFrameImage.h"
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -169,4 +170,22 @@ TEST_CASE("Temporary heap pressure preserves Vulkan decode position and recovers
     }
     reader.Close();
     CHECK(PendingBytes() == 0);
+}
+
+TEST_CASE("Concurrent Vulkan reservations include other threads until release", "[vulkan][memory]") {
+    using namespace openshot::vulkan_memory;
+    if (!Fits(QueryHeap(false), PendingBytes(), 8192)) {
+        SKIP("No room for two small reservations");
+    }
+    const auto baseline = PendingBytes();
+    {
+        Reservation first(4096);
+        auto worker = std::async(std::launch::async, [] {
+            Reservation second(4096);
+            return PendingBytes();
+        });
+        CHECK(worker.get() == baseline + 8192);
+        CHECK(PendingBytes() == baseline + 4096);
+    }
+    CHECK(PendingBytes() == baseline);
 }
