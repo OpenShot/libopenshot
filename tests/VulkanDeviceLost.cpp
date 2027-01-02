@@ -129,12 +129,16 @@ TEST_CASE("GPU reservations leave space for other workers and the display", "[vu
 TEST_CASE("Temporary heap pressure preserves Vulkan decode position and recovers", "[vulkan][memory]") {
     using namespace openshot;
     using namespace openshot::vulkan_memory;
-    if (!VulkanRenderingEnabled() || !QueryHeap().budget)
-        SKIP("Requires a Vulkan device reporting its heap budget");
+    if (!VulkanRenderingEnabled() || !QueryHeap().budget) {
+        WARN("Skipping Vulkan test: requires a Vulkan device reporting its heap budget");
+        return;
+    }
     FFmpegReader reader(TEST_MEDIA_PATH "sintel_trailer-720p.mp4");
     reader.Open();
-    if (!reader.GetFrame(1)->GetDeferredImage())
-        SKIP("Requires hardware video decode");
+    if (!reader.GetFrame(1)->GetDeferredImage()) {
+        WARN("Skipping Vulkan test: requires hardware video decode");
+        return;
+    }
     struct Restore {
         QByteArray value = qgetenv("OPENSHOT_GPU_MEMORY_LIMIT_MB");
         ~Restore() {
@@ -186,7 +190,8 @@ TEST_CASE("Temporary heap pressure preserves Vulkan decode position and recovers
 TEST_CASE("Concurrent Vulkan reservations include other threads until release", "[vulkan][memory]") {
     using namespace openshot::vulkan_memory;
     if (!Fits(QueryHeap(false), PendingBytes(), 8192)) {
-        SKIP("No room for two small reservations");
+        WARN("Skipping Vulkan test: no room for two small reservations");
+        return;
     }
     const auto baseline = PendingBytes();
     {
@@ -204,8 +209,10 @@ TEST_CASE("Concurrent Vulkan reservations include other threads until release", 
 TEST_CASE("A fresh heap sample does not restart failed preview prefetch", "[vulkan][memory]") {
     using namespace openshot;
     using namespace openshot::vulkan_memory;
-    if (!VulkanRenderingEnabled() || !QueryHeap().budget)
-        SKIP("Requires a Vulkan heap budget");
+    if (!VulkanRenderingEnabled() || !QueryHeap().budget) {
+        WARN("Skipping Vulkan test: requires a Vulkan heap budget");
+        return;
+    }
     struct Owner {
         ~Owner() { memory::Forget(this); }
     } cache;

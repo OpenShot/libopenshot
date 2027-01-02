@@ -3552,8 +3552,11 @@ TEST_CASE("Busy output pools charge only returned Vulkan buffers", "[vulkan][mem
 #ifndef __APPLE__
 TEST_CASE("Only returned buffers bypass Vulkan heap admission", "[vulkan][memory]") {
     using namespace openshot;
-    if (!VulkanAvailable() || !vulkan_memory::QueryHeap().budget)
-        SKIP("Requires a Vulkan heap budget");
+    if (!VulkanAvailable()) return;
+    if (!vulkan_memory::QueryHeap().budget) {
+        WARN("Skipping Vulkan test: requires a Vulkan heap budget");
+        return;
+    }
     struct Restore {
         QByteArray value = qgetenv("OPENSHOT_GPU_MEMORY_LIMIT_MB");
         ~Restore() {
